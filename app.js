@@ -4,14 +4,77 @@
   const CFG = window.APP_CONFIG || {};
   const UNITS = window.UNITS || [];
   const $app = document.getElementById("app");
-  const STORE_KEY = "englishQuest.v1";
+  const LEGACY_KEY = "englishQuest.v1";          // ancienne version (sans compte)
+  const SESSION_KEY = "englishQuest.session";     // { username, token, name }
+  const userKey = (u) => "englishQuest.user." + u;
 
-  // ---------- State (localStorage) ----------
-  const state = Object.assign(
-    { name: "", avatar: "🏴‍☠️", xp: 0, progress: {}, writings: {}, homeworkDone: {}, outbox: [], seenFeedback: 0, badges: {}, streak: 0, lastDay: "", muted: false, visited: {} },
-    JSON.parse(localStorage.getItem(STORE_KEY) || "{}")
-  );
-  const save = () => localStorage.setItem(STORE_KEY, JSON.stringify(state));
+  // ---------- State : un état par compte, sauvegardé localement ET dans le Google Sheet ----------
+  const DEFAULTS = () => ({ name: "", avatar: "🏴‍☠️", xp: 0, progress: {}, writings: {}, homeworkDone: {}, outbox: [], seenFeedback: 0, badges: {}, streak: 0, lastDay: "", muted: false, visited: {} });
+  const state = DEFAULTS();
+  let session = readJSON(SESSION_KEY, null);
+  function readJSON(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch (e) { return d; } }
+  function loadState(obj) {
+    Object.keys(state).forEach((k) => delete state[k]);
+    Object.assign(state, DEFAULTS(), obj || {});
+  }
+  if (session) loadState(readJSON(userKey(session.username), {}));
+
+  let cloudTimer = null, syncStatus = "ok";
+  const save = () => {
+    if (!session) return;
+    localStorage.setItem(userKey(session.username), JSON.stringify(state));
+    clearTimeout(cloudTimer);
+    cloudTimer = setTimeout(cloudSave, 2500);
+  };
+  const cloudData = () => { const { outbox, ...rest } = state; return JSON.stringify(rest); };
+  async function cloudSave() {
+    if (!session || !CFG.SHEET_URL) return;
+    setSync("saving");
+    const r = await api({ action: "save", data: cloudData() });
+    if (r && r.ok) setSync("ok");
+    else if (r && r.auth === false) { setSync("error"); toast("Session expirée : reconnecte-toi."); logout(true); }
+    else setSync("error");
+  }
+  function setSync(s) {
+    syncStatus = s;
+    const el = document.getElementById("sync");
+    if (el) { el.textContent = { ok: "☁️ sauvegardé", saving: "⏳ sauvegarde…", error: "⚠️ hors ligne" }[s]; el.className = "pill sync " + s; }
+  }
+  window.addEventListener("beforeunload", () => {
+    if (cloudTimer && session && CFG.SHEET_URL) {
+      try { navigator.sendBeacon(CFG.SHEET_URL, new Blob([JSON.stringify({ action: "save", username: session.username, token: session.token, data: cloudData() })], { type: "text/plain" })); } catch (e) {}
+    }
+  });
+  async function api(body) {
+    if (!CFG.SHEET_URL) return null;
+    try {
+      const r = await fetch(CFG.SHEET_URL, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify(Object.assign(session ? { username: session.username, token: session.token } : {}, body)),
+      });
+      return await r.json();
+    } catch (e) { return null; }
+  }
+  function startSession(res, extra) {
+    session = { username: res.username, token: res.token, name: res.name };
+    localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    let cloud = {};
+    try { cloud = JSON.parse(res.data || "{}"); } catch (e) {}
+    const local = readJSON(userKey(res.username), {});
+    const best = (local.xp || 0) > (cloud.xp || 0) ? local : cloud;
+    loadState(Object.assign({}, best, extra || {}, { name: res.name || best.name }));
+    if (!state.avatar) state.avatar = res.avatar || "🏴‍☠️";
+    updateStreak();
+    save();
+  }
+  function logout(silent) {
+    if (!silent && cloudTimer) { clearTimeout(cloudTimer); cloudSave(); }
+    session = null; localStorage.removeItem(SESSION_KEY);
+    loadState({});
+    location.hash = "#/";
+    router();
+  }
 
   // ---------- Helpers ----------
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -149,7 +212,7 @@
 
   // ---------- Sync Google Sheet ----------
   async function send(record) {
-    const payload = Object.assign({ date: new Date().toISOString(), student: state.name }, record);
+    const payload = Object.assign({ date: new Date().toISOString(), student: state.name || session?.name || "" }, record);
     if (!CFG.SHEET_URL) { state.outbox.push(payload); save(); return false; }
     try {
       await fetch(CFG.SHEET_URL, { method: "POST", mode: "no-cors", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify({ action: "submit", ...payload }) });
@@ -165,8 +228,12 @@
   }
   async function fetchSheet(action) {
     if (!CFG.SHEET_URL) return null;
+    if (action === "feedback") {
+      const r = await api({ action: "myfeedback" });
+      return r && r.ok ? r : null;
+    }
     try {
-      const r = await fetch(`${CFG.SHEET_URL}?action=${action}&student=${encodeURIComponent(state.name)}`);
+      const r = await fetch(`${CFG.SHEET_URL}?action=${action}`);
       return await r.json();
     } catch (e) { return null; }
   }
@@ -182,7 +249,8 @@
   };
   function router() {
     gameToken++;
-    if (!state.name) { applySkin(null); return renderLogin(); }
+    document.body.classList.toggle("logged-out", !session);
+    if (!session) { applySkin(null); return renderLogin(); }
     updateHeader();
     const [, page = "", arg] = (location.hash || "#/").split("/");
     if (page !== "unit") applySkin(null);
@@ -196,35 +264,93 @@
     document.getElementById("lvl").textContent = L.n;
     document.getElementById("streak").textContent = state.streak;
     document.getElementById("muteBtn").textContent = state.muted ? "🔇" : "🔊";
+    setSync(syncStatus);
   }
   window.addEventListener("hashchange", router);
 
-  // ---------- Login ----------
+  // ---------- Login / inscription (écran d'accueil cinéma) ----------
   const AVATARS = ["🏴‍☠️", "🧙‍♂️", "🧝", "🪓", "🎩", "🦖", "⚡", "🤖", "⚔️", "🦁", "🐉", "🦅"];
+  const MEDIA = window.MEDIA || {};
+  const posterOf = (u) => MEDIA[u.id]?.poster || "";
+  const ytThumb = (id) => `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+
   function renderLogin() {
-    let pick = state.avatar || AVATARS[0];
+    const posters = UNITS.filter(posterOf);
+    const row = (list) => list.concat(list).map((u) => `<div class="mq-item" style="--c:${u.theme}"><img src="${posterOf(u)}" alt="${esc(u.title)}" loading="lazy" referrerpolicy="no-referrer"><span>${u.emoji}</span></div>`).join("");
+    const bgVid = shuffle(UNITS.map((u) => MEDIA[u.id]?.videos?.[0]?.id).filter(Boolean))[0];
+    let mode = "login", pick = AVATARS[0];
+
     $app.innerHTML = `
-      <div class="panel login">
-        <div class="login-emojis">🏴‍☠️ 💍 🪓 🎩 🦖 ⚡ 🌌 🏛️</div>
-        <h1 class="glow">${esc(CFG.APP_NAME || "English Quest")}</h1>
-        <p>Huit univers de films et séries. Un seul but : <b>parler anglais comme un héros</b>.</p>
-        <input id="nameInput" type="text" placeholder="Ton prénom de héros" autofocus />
-        <div class="small">Choisis ton avatar</div>
-        <div class="avatars">${AVATARS.map((a) => `<button class="av ${a === pick ? "on" : ""}" data-a="${a}">${a}</button>`).join("")}</div>
-        <button class="btn big" id="go">Commencer l'aventure →</button>
+      <div class="splash">
+        ${bgVid ? `<div class="splash-video" inert aria-hidden="true"><iframe src="https://www.youtube-nocookie.com/embed/${bgVid}?autoplay=1&mute=1&controls=0&loop=1&playlist=${bgVid}&modestbranding=1&playsinline=1&rel=0" allow="autoplay; encrypted-media" tabindex="-1" title="bande-annonce"></iframe></div>` : ""}
+        <div class="marquee m1">${row(posters)}</div>
+        <div class="marquee m2">${row(shuffle(posters))}</div>
+        <div class="splash-shade"></div>
+        <div class="splash-card panel">
+          <div class="clap">🎬</div>
+          <h1 class="glow title-anim">${esc(CFG.APP_NAME || "English Quest")}</h1>
+          <p class="splash-sub">Apprends l'anglais dans <b>${UNITS.length} univers</b> de films et séries.<br>Cours, jeux, boss, bandes-annonces.</p>
+          <div class="seg"><button data-m="login" class="on">Se connecter</button><button data-m="register">Créer mon compte</button></div>
+          <div id="authForm"></div>
+          <div id="authMsg" class="auth-msg"></div>
+        </div>
       </div>`;
-    $app.querySelectorAll(".av").forEach((b) => (b.onclick = () => { pick = b.dataset.a; $app.querySelectorAll(".av").forEach((x) => x.classList.toggle("on", x === b)); sfx("click"); }));
-    const go = () => {
-      const v = document.getElementById("nameInput").value.trim();
-      if (!v) return toast("Écris ton prénom !");
-      state.name = v; state.avatar = pick; save();
-      updateStreak();
-      send({ type: "login", unit: "-", question: "Connexion", answer: pick });
-      confetti(); sfx("level");
-      router();
+
+    const draw = () => {
+      $app.querySelectorAll(".seg button").forEach((b) => b.classList.toggle("on", b.dataset.m === mode));
+      const f = document.getElementById("authForm");
+      f.innerHTML = `
+        <input id="uName" type="text" placeholder="Ton prénom ou pseudo" autocomplete="username" maxlength="30" />
+        <input id="uPin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="Code secret (4 chiffres)" autocomplete="${mode === "login" ? "current-password" : "new-password"}" />
+        ${mode === "register" ? `
+          <input id="uPin2" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="Confirme ton code" autocomplete="new-password" />
+          <div class="small">Choisis ton avatar</div>
+          <div class="avatars">${AVATARS.map((a) => `<button type="button" class="av ${a === pick ? "on" : ""}" data-a="${a}">${a}</button>`).join("")}</div>
+          <div class="small hint">⚠️ Retiens bien ton prénom et ton code : ils te permettront de retrouver ta progression sur n'importe quel téléphone ou ordinateur.</div>` : `
+          <div class="small hint">Pas encore de compte ? Clique sur « Créer mon compte ».</div>`}
+        <button class="btn big" id="go">${mode === "login" ? "▶ Entrer dans l'aventure" : "✨ Créer mon compte"}</button>`;
+      f.querySelectorAll(".av").forEach((b) => (b.onclick = () => { pick = b.dataset.a; f.querySelectorAll(".av").forEach((x) => x.classList.toggle("on", x === b)); sfx("click"); }));
+      f.querySelectorAll("input").forEach((i) => (i.onkeydown = (e) => { if (e.key === "Enter") go(); }));
+      f.querySelector("#go").onclick = go;
+      window.focus();
+      f.querySelector("#uName").focus();
     };
-    document.getElementById("go").onclick = go;
-    document.getElementById("nameInput").onkeydown = (e) => e.key === "Enter" && go();
+    const msg = (t, ok) => { const m = document.getElementById("authMsg"); m.textContent = t || ""; m.className = "auth-msg " + (ok ? "ok" : "err"); };
+
+    async function go() {
+      const name = document.getElementById("uName").value.trim();
+      const pin = document.getElementById("uPin").value.trim();
+      if (name.length < 2) return msg("Écris ton prénom ou pseudo (au moins 2 lettres).");
+      if (!/^\d{4}$/.test(pin)) return msg("Le code secret doit faire exactement 4 chiffres.");
+      if (!CFG.SHEET_URL) return msg("L'app n'est pas reliée au Google Sheet (config.js).");
+      const btn = document.getElementById("go"); btn.disabled = true; msg("⏳ Connexion…", true);
+      let res;
+      if (mode === "register") {
+        const pin2 = document.getElementById("uPin2").value.trim();
+        if (pin !== pin2) { btn.disabled = false; return msg("Les deux codes ne sont pas identiques."); }
+        const legacy = readJSON(LEGACY_KEY, null);
+        const start = Object.assign(DEFAULTS(), legacy && legacy.xp ? legacy : {}, { name, avatar: pick });
+        delete start.outbox;
+        res = await api({ action: "register", username: name, name, pin, avatar: pick, data: JSON.stringify(start) });
+        if (res && res.ok && res.token) { if (legacy) localStorage.removeItem(LEGACY_KEY); startSession(res, { name: res.name || name, avatar: pick }); }
+      } else {
+        res = await api({ action: "login", username: name, pin });
+        if (res && res.ok && res.token) startSession(res);
+        else if (res && res.notFound) { mode = "register"; draw(); document.getElementById("uName").value = name; }
+        else if (res && res.needsPin) { mode = "register"; draw(); document.getElementById("uName").value = name; }
+      }
+      if (!res) { btn.disabled = false; return msg("Impossible de joindre le serveur. Vérifie ta connexion internet."); }
+      if (res.ok && !res.token) { btn.disabled = false; return msg("Le serveur n'est pas encore à jour (script Google à redéployer). Préviens " + (CFG.TEACHER_NAME || "ton prof") + " !"); }
+      if (!res.ok) { btn.disabled = false; return msg(res.error || "Erreur."); }
+      msg("");
+      send({ type: mode === "register" ? "inscription" : "connexion", unit: "-", question: mode === "register" ? "Nouveau compte" : "Connexion", answer: state.avatar });
+      confetti(); sfx("level");
+      toast(mode === "register" ? `🎉 Bienvenue ${state.name} ! Ton compte est créé.` : `👋 Content de te revoir, ${state.name} !`);
+      router(); checkBadges(); updateBadges();
+    }
+
+    $app.querySelectorAll(".seg button").forEach((b) => (b.onclick = () => { mode = b.dataset.m; msg(""); draw(); }));
+    draw();
   }
 
   // ---------- Home ----------
@@ -232,6 +358,10 @@
     const L = level(state.xp);
     const nBadges = Object.keys(state.badges).length;
     const last = UNITS.find((u) => u.id === state.lastUnit);
+    const withVid = UNITS.filter((u) => MEDIA[u.id]?.videos?.length);
+    const day = Math.floor(Date.now() / 864e5);
+    const fu = withVid[day % (withVid.length || 1)];
+    const featured = fu ? { u: fu, v: MEDIA[fu.id].videos[0] } : null;
     $app.innerHTML = `
       <section class="panel hero">
         <div class="hero-top">
@@ -250,15 +380,31 @@
         </div>
         ${last ? `<a class="btn" href="#/unit/${last.id}" style="margin-top:14px">▶ Reprendre : ${last.emoji} ${esc(last.title)}</a>` : ""}
       </section>
+      ${featured ? `
+      <section class="featured" style="--c:${featured.u.theme}">
+        <div class="featured-media" data-vid="${featured.v.id}">
+          <img src="${ytThumb(featured.v.id)}" alt="" referrerpolicy="no-referrer">
+          <button class="play" aria-label="Lire la bande-annonce">▶</button>
+        </div>
+        <div class="featured-info">
+          <div class="small">🎞️ BANDE-ANNONCE DU JOUR</div>
+          <h2>${featured.u.emoji} ${esc(featured.u.title)}</h2>
+          <p class="small">${esc(featured.v.title)}</p>
+          <p>Regarde-la en anglais, puis lance-toi dans la mission : <b>${esc(featured.u.subtitle)}</b>.</p>
+          <a class="btn" href="#/unit/${featured.u.id}">Entrer dans l'univers →</a>
+        </div>
+      </section>` : ""}
       <h2 class="section-title">🎬 Choisis ton univers</h2>
       <div class="grid">
         ${UNITS.map((u) => {
           const p = unitProgress(u), won = state.progress[u.id]?.bossWon;
           return `
           <a class="card movie" href="#/unit/${u.id}" style="--c:${u.theme};--cardbg:${u.skin?.bg || "var(--panel)"};--cf:'${u.skin?.font || "Cinzel"}'">
-            <div class="poster">
+            <div class="poster ${posterOf(u) ? "has-img" : ""}">
+              ${posterOf(u) ? `<img src="${posterOf(u)}" alt="${esc(u.title)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}
               <div class="emoji">${u.emoji}</div>
               ${won ? `<div class="won" title="Boss vaincu">⚔️</div>` : ""}
+              ${MEDIA[u.id]?.videos?.length ? `<div class="has-trailer">▶ bande-annonce</div>` : ""}
             </div>
             <h3>${esc(u.title)}</h3>
             <div class="sub">${esc(u.subtitle)}</div>
@@ -281,10 +427,17 @@
         </a>
       </div>
       <p class="small" style="margin-top:30px;text-align:center">
-        Pas ${esc(state.name)} ? <a href="#" id="logout">Changer de prénom / d'avatar</a>
+        Connecté en tant que <b>${esc(state.name)}</b> · <a href="#" id="logout">Se déconnecter</a> · <a href="#" id="avatarBtn">Changer d'avatar</a>
         ${!CFG.SHEET_URL ? ` · <a href="#" id="export">Exporter mes réponses</a>` : ""}
       </p>`;
-    document.getElementById("logout").onclick = (e) => { e.preventDefault(); if (confirm("Changer de prénom ? (la progression est conservée)")) { state.name = ""; save(); router(); } };
+    document.getElementById("logout").onclick = (e) => { e.preventDefault(); if (confirm("Se déconnecter ? Ta progression est sauvegardée, tu la retrouveras avec ton prénom et ton code.")) logout(); };
+    const fm = $app.querySelector(".featured-media");
+    if (fm) fm.onclick = () => playVideo(fm, fm.dataset.vid);
+    document.getElementById("avatarBtn").onclick = (e) => {
+      e.preventDefault();
+      const i = AVATARS.indexOf(state.avatar);
+      state.avatar = AVATARS[(i + 1) % AVATARS.length]; save(); updateHeader(); renderHome();
+    };
     const ex = document.getElementById("export");
     if (ex) ex.onclick = (e) => {
       e.preventDefault();
@@ -316,11 +469,15 @@
     $app.innerHTML = `
       <div class="unit-hero" style="--c:${u.theme}">
         <a href="#/" class="small">← Tous les univers</a>
-        <div class="unit-title"><span class="big-emoji">${u.emoji}</span><div><h1>${esc(u.title)}</h1><div class="tagline">« ${esc(u.tagline || "")} »</div></div></div>
+        <div class="unit-title">
+          ${posterOf(u) ? `<img class="unit-poster" src="${posterOf(u)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}
+          <span class="big-emoji">${u.emoji}</span><div><h1>${esc(u.title)}</h1><div class="tagline">« ${esc(u.tagline || "")} »</div></div>
+        </div>
         <p>${esc(u.intro)}</p>
         <div class="rankline">Grade : <b>${esc(unitRank(u))}</b> · ${unitProgress(u)}% <div class="progress"><div style="width:${unitProgress(u)}%"></div></div></div>
       </div>
       <div class="tabs" style="--c:${u.theme}">
+        ${MEDIA[u.id]?.videos?.length ? `<button data-t="cinema">🎞️ Ciné-club</button>` : ""}
         <button data-t="lesson">📖 Cours</button>
         <button data-t="vocab">🃏 Vocabulaire</button>
         <button data-t="quiz">🎯 Quiz</button>
@@ -330,7 +487,7 @@
         <button data-t="write">✍️ Rédaction</button>
       </div>
       <div id="tab" style="--c:${u.theme}"></div>`;
-    const tabs = { lesson: tabLesson, vocab: tabVocab, quiz: tabVocabQuiz, ex: tabExercises, write: tabWriting, quotes: tabQuotes, boss: tabBoss };
+    const tabs = { cinema: tabCinema, lesson: tabLesson, vocab: tabVocab, quiz: tabVocabQuiz, ex: tabExercises, write: tabWriting, quotes: tabQuotes, boss: tabBoss };
     const btns = $app.querySelectorAll(".tabs button");
     btns.forEach((b) => (b.onclick = () => {
       btns.forEach((x) => x.classList.toggle("active", x === b));
@@ -338,7 +495,64 @@
       sfx("click");
       tabs[b.dataset.t](u, document.getElementById("tab"));
     }));
-    btns[0].click();
+    ([...btns].find((b) => b.dataset.t === "lesson") || btns[0]).click();
+  }
+
+  // --- Lecteur YouTube (chargé seulement au clic, avec repli vers YouTube)
+  function playVideo(box, id) {
+    box.innerHTML = `<iframe src="https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0&cc_load_policy=1&cc_lang_pref=en&hl=en" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen title="vidéo"></iframe>
+      <a class="yt-fallback" href="https://www.youtube.com/watch?v=${id}" target="_blank" rel="noopener">La vidéo ne se lance pas ? Ouvrir sur YouTube ↗</a>`;
+    box.classList.add("playing");
+  }
+
+  // --- Ciné-club : bandes-annonces + mission d'écoute
+  function tabCinema(u, el) {
+    const vids = MEDIA[u.id]?.videos || [];
+    const key = `${u.id}-cinema`;
+    const w = state.writings[key] || {};
+    el.innerHTML = `
+      <div class="panel cinema">
+        <div class="small">🎞️ CINÉ-CLUB · Regarde en anglais (sous-titres anglais si possible)</div>
+        <div class="screen" data-vid="${vids[0].id}">
+          <img src="${ytThumb(vids[0].id)}" alt="" referrerpolicy="no-referrer">
+          <button class="play" aria-label="Lire">▶</button>
+        </div>
+        <h3 class="now">${esc(vids[0].title)}</h3>
+        ${vids.length > 1 ? `<div class="playlist">${vids.map((v, k) => `<button class="pl ${k === 0 ? "on" : ""}" data-k="${k}"><img src="${ytThumb(v.id)}" alt="" referrerpolicy="no-referrer"><span>${esc(v.title)}</span></button>`).join("")}</div>` : ""}
+      </div>
+      <div class="panel ex">
+        <h3 style="margin-top:0">🎧 Mission d'écoute</h3>
+        <ol>
+          <li>Regarde la bande-annonce <b>une première fois</b> sans rien écrire.</li>
+          <li>Regarde-la <b>une deuxième fois</b> et note <b>5 mots ou expressions en anglais</b> que tu as entendus ou lus.</li>
+          <li>Écris <b>3 phrases en anglais</b> : qui sont les personnages ? Que se passe-t-il ? Est-ce que tu as envie de voir le film et pourquoi ?</li>
+        </ol>
+        <textarea id="cineTxt" placeholder="5 words I heard: ...&#10;&#10;In this trailer, ...">${esc(w.text || "")}</textarea>
+        <div class="wc"><span id="cineCnt">0</span> mots ${w.sent ? "· ✅ envoyé le " + new Date(w.sent).toLocaleDateString("fr-FR") : ""}</div>
+        <div class="row" style="justify-content:flex-start;margin-top:10px">
+          <button class="btn" id="cineSend">Envoyer à ${esc(CFG.TEACHER_NAME || "mon prof")} (+20 XP)</button>
+        </div>
+      </div>`;
+    const screen = el.querySelector(".screen");
+    screen.onclick = () => !screen.classList.contains("playing") && playVideo(screen, screen.dataset.vid);
+    el.querySelectorAll(".pl").forEach((b) => (b.onclick = () => {
+      const v = vids[+b.dataset.k];
+      el.querySelectorAll(".pl").forEach((x) => x.classList.toggle("on", x === b));
+      el.querySelector(".now").textContent = v.title;
+      screen.dataset.vid = v.id; playVideo(screen, v.id);
+    }));
+    const ta = el.querySelector("#cineTxt"), cnt = el.querySelector("#cineCnt");
+    const upd = () => { cnt.textContent = words(ta.value); state.writings[key] = { ...(state.writings[key] || {}), text: ta.value }; save(); };
+    ta.oninput = upd; cnt.textContent = words(ta.value);
+    el.querySelector("#cineSend").onclick = async () => {
+      if (words(ta.value) < 15) return toast("Écris au moins 5 mots + 3 phrases !");
+      const first = !state.writings[key].sent;
+      state.writings[key].sent = Date.now(); save();
+      await send({ type: "cine-club", unit: u.id, question: "Mission d'écoute : bande-annonce", answer: ta.value });
+      if (first) addXP(20);
+      confetti(); toast("🎬 Envoyé !" + (first ? " +20 XP" : ""));
+      tabCinema(u, el);
+    };
   }
 
   const lessonOf = (u) => (window.LESSONS && window.LESSONS[u.id]) || u.lesson || [];
@@ -522,7 +736,7 @@
           inp.style.borderColor = ok ? "var(--good)" : "var(--bad)";
           finish(e, ok, inp.value);
         };
-        btn.onclick = check; inp.onkeydown = (ev) => ev.key === "Enter" && check();
+        btn.onclick = check; inp.onkeydown = (ev) => { if (ev.key === "Enter") check(); };
       } else if (e.type === "order") {
         let picked = [];
         const pool = shuffle(e.words.map((w, k) => ({ w, k })));
@@ -736,7 +950,7 @@
         const nx = el.querySelector("#nx"); nx.focus(); nx.onclick = () => { i++; draw(); };
       };
       el.querySelector("#ok").onclick = check;
-      el.querySelectorAll("input").forEach((x) => (x.onkeydown = (ev) => ev.key === "Enter" && check()));
+      el.querySelectorAll("input").forEach((x) => (x.onkeydown = (ev) => { if (ev.key === "Enter") check(); }));
     };
     draw();
   }
@@ -796,7 +1010,7 @@
   async function updateBadges(hw, fb) {
     const set = (id, n) => { const b = document.getElementById(id); b.textContent = n; b.classList.toggle("hidden", !n); };
     if (hw !== undefined) { set("hwBadge", hw); set("fbBadge", fb); return; }
-    if (!CFG.SHEET_URL || !state.name) return;
+    if (!CFG.SHEET_URL || !session) return;
     const [h, f] = await Promise.all([fetchSheet("homework"), fetchSheet("feedback")]);
     const pending = (h?.homework || []).filter((x) => x.id && String(x.active).toLowerCase() !== "non" && !state.homeworkDone[x.id]?.sent).length;
     const newFb = Math.max(0, (f?.feedback || []).length - (state.seenFeedback || 0));
@@ -808,8 +1022,18 @@
   document.title = CFG.APP_NAME || "English Quest";
   document.getElementById("muteBtn").onclick = () => { state.muted = !state.muted; save(); updateHeader(); };
   loadFonts();
-  if (state.name) updateStreak();
+  if (session) updateStreak();
   router();
+  if (session && CFG.SHEET_URL) {
+    api({ action: "load" }).then((r) => {
+      if (r && r.auth === false) { toast("Session expirée : reconnecte-toi."); return logout(true); }
+      if (r && r.ok && r.data) {
+        let cloud = {}; try { cloud = JSON.parse(r.data); } catch (e) {}
+        if ((cloud.xp || 0) > (state.xp || 0)) { loadState(Object.assign({}, cloud, { outbox: state.outbox })); save(); router(); toast("☁️ Progression récupérée depuis ton compte"); }
+        else if ((cloud.xp || 0) < (state.xp || 0)) cloudSave();
+      }
+    });
+  }
   checkBadges();
   flushOutbox();
   updateBadges();

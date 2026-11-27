@@ -21,6 +21,10 @@ Chaque univers contient : 📖 un cours long · 🃏 des flashcards · 🎯 un q
 
 Côté jeu : niveaux et XP, série de jours (🔥), 12 badges, grades propres à chaque univers, avatar, sons (on peut couper le son) et confettis.
 
+**Comptes** : chaque élève crée son compte (prénom + code secret à 4 chiffres). Sa progression est sauvegardée dans le Google Sheet (onglet `Comptes`) : il la retrouve sur n'importe quel appareil. Code oublié ? Vide sa cellule `pin_hash` dans l'onglet `Comptes`, et il choisira un nouveau code à sa prochaine connexion, sans rien perdre.
+
+**Films** : affiches (`media.js`), écran d'accueil animé, « bande-annonce du jour » et onglet 🎞️ Ciné-club (bandes-annonces YouTube et mission d'écoute) dans chaque univers.
+
 ## Fichiers
 
 ```
@@ -34,6 +38,7 @@ lessons/lotr.js
 lessons/vikings.js
 lessons/peaky.js
 config.js                ← URL du Google Sheet
+media.js                 ← affiches et bandes-annonces YouTube de chaque univers
 google-apps-script.gs    script à coller dans le Google Sheet
 ```
 
