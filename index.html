@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>English Quest</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;800&family=Inter:wght@400;600;700&family=Bangers&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="fx" aria-hidden="true"></div>
+  <header class="topbar">
+    <a href="#/" class="brand"><span class="logo">⚓</span> <span id="appName">English Quest</span></a>
+    <nav>
+      <a href="#/">Accueil</a>
+      <a href="#/review">Révisions</a>
+      <a href="#/homework">Devoirs <span id="hwBadge" class="badge hidden"></span></a>
+      <a href="#/messages">Corrections <span id="fbBadge" class="badge hidden"></span></a>
+      <a href="#/trophies">Trophées</a>
+    </nav>
+    <div class="user">
+      <span id="userName"></span>
+      <span class="pill">Niv. <b id="lvl">1</b></span>
+      <span class="pill"><b id="xp">0</b> XP</span>
+      <span class="pill">🔥 <b id="streak">0</b></span>
+      <button id="muteBtn" class="mute" title="Son">🔊</button>
+    </div>
+  </header>
+
+  <main id="app"></main>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="config.js"></script>
+  <script src="content.js"></script>
+  <script src="lessons/pirates.js"></script>
+  <script src="lessons/lotr.js"></script>
+  <script src="lessons/vikings.js"></script>
+  <script src="lessons/peaky.js"></script>
+  <!-- Nouveaux univers : un fichier units/<id>.js (données) + lessons/<id>.js (cours) -->
+  <script src="units/jurassic.js"></script>
+  <script src="lessons/jurassic.js"></script>
+  <script src="units/hogwarts.js"></script>
+  <script src="lessons/hogwarts.js"></script>
+  <script src="units/starwars.js"></script>
+  <script src="lessons/starwars.js"></script>
+  <script src="units/gladiator.js"></script>
+  <script src="lessons/gladiator.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
