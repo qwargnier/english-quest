@@ -1,1040 +1,1204 @@
-/* English Quest — application (pas besoin de toucher ce fichier pour ajouter du contenu :
-   univers dans content.js et units/*.js, cours dans lessons/*.js, devoirs/corrections dans le Google Sheet). */
+/* English Flow — Cours d'anglais progressif illustré par des extraits de films/séries */
 (() => {
-  const CFG = window.APP_CONFIG || {};
-  const UNITS = window.UNITS || [];
+  const STORAGE_KEY = "englishFlow.v2";
+
   const $app = document.getElementById("app");
-  const LEGACY_KEY = "englishQuest.v1";          // ancienne version (sans compte)
-  const SESSION_KEY = "englishQuest.session";     // { username, token, name }
-  const userKey = (u) => "englishQuest.user." + u;
+  const $toast = document.getElementById("toast");
+  const $modal = document.getElementById("universeModal");
+  const $modalGrid = document.getElementById("modalUniverseGrid");
 
-  // ---------- State : un état par compte, sauvegardé localement ET dans le Google Sheet ----------
-  const DEFAULTS = () => ({ name: "", avatar: "🏴‍☠️", xp: 0, progress: {}, writings: {}, homeworkDone: {}, outbox: [], seenFeedback: 0, badges: {}, streak: 0, lastDay: "", muted: false, visited: {} });
-  const state = DEFAULTS();
-  let session = readJSON(SESSION_KEY, null);
-  function readJSON(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch (e) { return d; } }
-  function loadState(obj) {
-    Object.keys(state).forEach((k) => delete state[k]);
-    Object.assign(state, DEFAULTS(), obj || {});
-  }
-  if (session) loadState(readJSON(userKey(session.username), {}));
+  const getModules = () => (window.COURSE && Array.isArray(window.COURSE.modules) ? window.COURSE.modules : []);
+  const getUniverses = () => (Array.isArray(window.UNIVERSES) ? window.UNIVERSES : []);
 
-  let cloudTimer = null, syncStatus = "ok";
-  const save = () => {
-    if (!session) return;
-    localStorage.setItem(userKey(session.username), JSON.stringify(state));
-    clearTimeout(cloudTimer);
-    cloudTimer = setTimeout(cloudSave, 2500);
-  };
-  const cloudData = () => { const { outbox, ...rest } = state; return JSON.stringify(rest); };
-  async function cloudSave() {
-    if (!session || !CFG.SHEET_URL) return;
-    setSync("saving");
-    const r = await api({ action: "save", data: cloudData() });
-    if (r && r.ok) setSync("ok");
-    else if (r && r.auth === false) { setSync("error"); toast("Session expirée : reconnecte-toi."); logout(true); }
-    else setSync("error");
-  }
-  function setSync(s) {
-    syncStatus = s;
-    const el = document.getElementById("sync");
-    if (el) { el.textContent = { ok: "☁️ sauvegardé", saving: "⏳ sauvegarde…", error: "⚠️ hors ligne" }[s]; el.className = "pill sync " + s; }
-  }
-  window.addEventListener("beforeunload", () => {
-    if (cloudTimer && session && CFG.SHEET_URL) {
-      try { navigator.sendBeacon(CFG.SHEET_URL, new Blob([JSON.stringify({ action: "save", username: session.username, token: session.token, data: cloudData() })], { type: "text/plain" })); } catch (e) {}
-    }
+  // ---------- État persisté (zéro écran de connexion) ----------
+  const defaultState = () => ({
+    universeId: (getUniverses()[0] && getUniverses()[0].id) || "pirates",
+    progress: {}, // { [moduleId]: { clip: bool, cards: bool, expr: bool, practice: bool, bestScore: number } }
+    lastModuleId: null,
+    muted: false,
   });
-  async function api(body) {
-    if (!CFG.SHEET_URL) return null;
+
+  function loadState() {
     try {
-      const r = await fetch(CFG.SHEET_URL, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: JSON.stringify(Object.assign(session ? { username: session.username, token: session.token } : {}, body)),
-      });
-      return await r.json();
-    } catch (e) { return null; }
+      const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+      return Object.assign(defaultState(), raw || {});
+    } catch (e) {
+      return defaultState();
+    }
   }
-  function startSession(res, extra) {
-    session = { username: res.username, token: res.token, name: res.name };
-    localStorage.setItem(SESSION_KEY, JSON.stringify(session));
-    let cloud = {};
-    try { cloud = JSON.parse(res.data || "{}"); } catch (e) {}
-    const local = readJSON(userKey(res.username), {});
-    const best = (local.xp || 0) > (cloud.xp || 0) ? local : cloud;
-    loadState(Object.assign({}, best, extra || {}, { name: res.name || best.name }));
-    if (!state.avatar) state.avatar = res.avatar || "🏴‍☠️";
-    updateStreak();
-    save();
-  }
-  function logout(silent) {
-    if (!silent && cloudTimer) { clearTimeout(cloudTimer); cloudSave(); }
-    session = null; localStorage.removeItem(SESSION_KEY);
-    loadState({});
-    location.hash = "#/";
-    router();
-  }
+
+  const state = loadState();
+  const saveState = () => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch (e) {}
+  };
 
   // ---------- Helpers ----------
-  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const norm = (s) => String(s || "").toLowerCase().replace(/[’`]/g, "'").replace(/[.,!?;:"]/g, "").replace(/\s+/g, " ").trim();
-  const shuffle = (a) => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
-  const words = (t) => (t.trim().match(/\S+/g) || []).length;
-  const unitById = (id) => UNITS.find((u) => u.id === id);
-  function toast(msg) {
-    const t = document.getElementById("toast");
-    t.textContent = msg; t.classList.remove("hidden");
-    clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.add("hidden"), 2600);
-  }
-  function addXP(n) {
-    const before = level(state.xp).n;
-    state.xp += n; save();
-    document.getElementById("xp").textContent = state.xp;
-    const after = level(state.xp);
-    if (after.n > before) { confetti(); sfx("level"); toast(`⭐ Niveau ${after.n} ! Tu es maintenant « ${after.title} »`); }
-    checkBadges();
+  const esc = (s) =>
+    String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  const norm = (s) =>
+    String(s || "")
+      .toLowerCase()
+      .replace(/[’`]/g, "'")
+      .replace(/[.,!?;:"]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+
+  const shuffle = (arr) => {
+    const a = arr.slice();
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  };
+
+  function getUniverse(id = state.universeId) {
+    const list = getUniverses();
+    return list.find((u) => u.id === id) || list[0];
   }
 
-  // ---------- Fun : niveaux, badges, série, sons, confettis ----------
-  const LEVEL_TITLES = ["Moussaillon", "Apprenti", "Aventurier", "Explorateur", "Héros", "Champion", "Légende", "Maître des langues"];
-  function level(xp) {
-    const n = Math.floor(Math.sqrt(xp / 40)) + 1;
-    const cur = 40 * (n - 1) ** 2, next = 40 * n ** 2;
-    return { n, title: LEVEL_TITLES[Math.min(n - 1, LEVEL_TITLES.length - 1)], pct: ((xp - cur) / (next - cur)) * 100, toNext: next - xp };
+  function getModule(id) {
+    return getModules().find((m) => m.id === id);
   }
-  const BADGES = [
-    { id: "first-step", emoji: "👣", name: "Premier pas", desc: "Lire une première partie de cours", test: () => UNITS.some((u) => Object.keys(state.progress[u.id]?.read || {}).length) },
-    { id: "scholar", emoji: "📚", name: "Érudit", desc: "Finir un cours en entier", test: () => UNITS.some((u) => Object.keys(state.progress[u.id]?.read || {}).length >= lessonOf(u).length && lessonOf(u).length) },
-    { id: "perfect", emoji: "🎯", name: "Sans faute", desc: "Faire un sans-faute aux exercices", test: () => UNITS.some((u) => state.progress[u.id]?.perfect) },
-    { id: "boss", emoji: "⚔️", name: "Tueur de boss", desc: "Vaincre un boss", test: () => UNITS.some((u) => state.progress[u.id]?.bossWon) },
-    { id: "boss-3", emoji: "🐉", name: "Légende vivante", desc: "Vaincre 3 boss différents", test: () => UNITS.filter((u) => state.progress[u.id]?.bossWon).length >= 3 },
-    { id: "cinephile", emoji: "🎬", name: "Cinéphile", desc: "Faire un sans-faute à « Qui a dit ça ? »", test: () => UNITS.some((u) => state.progress[u.id]?.quotesPerfect) },
-    { id: "traveller", emoji: "🌍", name: "Voyageur", desc: "Visiter 5 univers", test: () => Object.keys(state.visited).length >= 5 },
-    { id: "writer", emoji: "✍️", name: "Plume d'or", desc: "Envoyer une rédaction", test: () => Object.values(state.writings).some((w) => w.sent) },
-    { id: "streak-3", emoji: "🔥", name: "En feu", desc: "3 jours de suite", test: () => state.streak >= 3 },
-    { id: "streak-7", emoji: "🌋", name: "Inarrêtable", desc: "7 jours de suite", test: () => state.streak >= 7 },
-    { id: "xp-500", emoji: "💎", name: "500 XP", desc: "Atteindre 500 XP", test: () => state.xp >= 500 },
-    { id: "xp-2000", emoji: "👑", name: "2000 XP", desc: "Atteindre 2000 XP", test: () => state.xp >= 2000 },
-  ];
-  function checkBadges() {
-    BADGES.forEach((b) => {
-      if (!state.badges[b.id] && b.test()) {
-        state.badges[b.id] = Date.now(); save();
-        setTimeout(() => { confetti(); sfx("level"); toast(`🏅 Badge débloqué : ${b.emoji} ${b.name}`); }, 600);
-        send({ type: "badge", unit: "-", question: b.name, answer: b.desc });
+
+  function modProg(moduleId) {
+    if (!state.progress[moduleId]) {
+      state.progress[moduleId] = { clip: false, cards: false, expr: false, practice: false, bestScore: 0 };
+    }
+    return state.progress[moduleId];
+  }
+
+  function moduleCompletion(moduleId) {
+    const p = state.progress[moduleId];
+    if (!p) return 0;
+    let done = 0;
+    if (p.clip) done++;
+    if (p.cards) done++;
+    if (p.expr) done++;
+    if (p.practice) done++;
+    return Math.round((done / 4) * 100);
+  }
+
+  function isModuleDone(moduleId) {
+    const p = state.progress[moduleId];
+    return !!(p && p.practice);
+  }
+
+  function globalStats() {
+    const mods = getModules();
+    if (!mods.length) return { pct: 0, doneCount: 0, total: 0, nextModule: null };
+    let sum = 0;
+    let doneCount = 0;
+    let nextModule = null;
+    for (const m of mods) {
+      const c = moduleCompletion(m.id);
+      sum += c;
+      if (isModuleDone(m.id)) {
+        doneCount++;
+      } else if (!nextModule) {
+        nextModule = m;
       }
-    });
+    }
+    return {
+      pct: Math.round(sum / mods.length),
+      doneCount,
+      total: mods.length,
+      nextModule: nextModule || mods[mods.length - 1],
+    };
   }
-  function updateStreak() {
-    const today = new Date().toISOString().slice(0, 10);
-    if (state.lastDay === today) return;
-    const y = new Date(Date.now() - 864e5).toISOString().slice(0, 10);
-    state.streak = state.lastDay === y ? state.streak + 1 : 1;
-    state.lastDay = today; save();
+
+  function highlightText(sentence, words) {
+    const safe = esc(sentence);
+    const list = (Array.isArray(words) ? words : [words]).filter(Boolean);
+    if (!list.length) return safe;
+    // Trier du plus long au plus court pour préserver les expressions multi-mots
+    const sorted = [...new Set(list)].sort((a, b) => b.length - a.length);
+    const pattern = sorted.map((w) => esc(w).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    const re = new RegExp(`(?<![A-Za-z])(${pattern})(?![A-Za-z])`, "gi");
+    return safe.replace(re, '<mark class="hl">$1</mark>');
   }
-  let gameToken = 0; // invalide les chronos du boss quand on change de page / d'onglet
-  let audioCtx;
-  function sfx(kind) {
+
+  let toastTimer = null;
+  function toast(msg) {
+    if (!$toast) return;
+    $toast.textContent = msg;
+    $toast.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => $toast.classList.add("hidden"), 2600);
+  }
+
+  // ---------- Audio (Web Audio SFX + Synthèse vocale anglaise) ----------
+  let audioCtx = null;
+  function sfx(type) {
     if (state.muted) return;
     try {
-      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-      const notes = { good: [660, 880], bad: [220, 160], level: [523, 659, 784, 1047], hit: [300, 500], click: [440] }[kind] || [440];
-      notes.forEach((f, k) => {
-        const o = audioCtx.createOscillator(), g = audioCtx.createGain();
-        o.type = kind === "bad" ? "sawtooth" : "triangle"; o.frequency.value = f;
-        const t = audioCtx.currentTime + k * 0.09;
-        g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.18, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
-        o.connect(g).connect(audioCtx.destination); o.start(t); o.stop(t + 0.2);
-      });
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+
+      const now = audioCtx.currentTime;
+      const playTone = (freq, start, dur, wave = "sine", gainVal = 0.08) => {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = wave;
+        osc.frequency.setValueAtTime(freq, start);
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(gainVal, start + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(start);
+        osc.stop(start + dur + 0.02);
+      };
+
+      if (type === "ok") {
+        playTone(523.25, now, 0.14, "triangle", 0.09);
+        playTone(659.25, now + 0.09, 0.2, "triangle", 0.09);
+      } else if (type === "bad") {
+        playTone(240, now, 0.16, "sawtooth", 0.05);
+        playTone(195, now + 0.1, 0.18, "sawtooth", 0.045);
+      } else if (type === "step") {
+        playTone(440, now, 0.1, "sine", 0.06);
+        playTone(587.33, now + 0.07, 0.15, "sine", 0.06);
+      } else if (type === "win") {
+        [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => playTone(f, now + i * 0.09, 0.28, "triangle", 0.09));
+      }
     } catch (e) {}
   }
-  function confetti(n = 90) {
-    const box = document.createElement("div"); box.className = "confetti";
-    const colors = ["#d4a84b", "#e0565b", "#3fb37f", "#4aa3df", "#b57edc", "#fff"];
-    for (let k = 0; k < n; k++) {
-      const c = document.createElement("i");
-      c.style.left = Math.random() * 100 + "vw";
-      c.style.background = colors[k % colors.length];
-      c.style.animationDelay = Math.random() * 0.6 + "s";
-      c.style.animationDuration = 1.8 + Math.random() * 1.6 + "s";
-      c.style.transform = `rotate(${Math.random() * 360}deg)`;
-      box.appendChild(c);
-    }
-    document.body.appendChild(box); setTimeout(() => box.remove(), 4000);
+
+  let cachedVoice = null;
+  function pickEnglishVoice() {
+    if (!("speechSynthesis" in window)) return null;
+    const voices = window.speechSynthesis.getVoices();
+    if (!voices.length) return null;
+    return (
+      voices.find((v) => /en[-_](GB|US)/i.test(v.lang) && /Samantha|Daniel|Google|Natural|Aria|Guy/i.test(v.name)) ||
+      voices.find((v) => /^en[-_]/i.test(v.lang)) ||
+      null
+    );
   }
-  function floatXP(n, el) {
-    const f = document.createElement("div"); f.className = "float-xp"; f.textContent = `+${n} XP`;
-    const r = (el || document.body).getBoundingClientRect();
-    f.style.left = r.left + r.width / 2 + "px"; f.style.top = r.top + window.scrollY + "px";
-    document.body.appendChild(f); setTimeout(() => f.remove(), 1200);
+  if ("speechSynthesis" in window) {
+    window.speechSynthesis.onvoiceschanged = () => {
+      cachedVoice = pickEnglishVoice();
+    };
   }
 
-  // ---------- Thème visuel par univers ----------
-  function loadFonts() {
-    const fams = [...new Set(UNITS.map((u) => u.skin?.font).filter(Boolean))];
-    if (!fams.length) return;
-    const l = document.createElement("link"); l.rel = "stylesheet";
-    l.href = "https://fonts.googleapis.com/css2?" + fams.map((f) => "family=" + f.replace(/ /g, "+")).join("&") + "&display=swap";
-    document.head.appendChild(l);
-  }
-  function applySkin(u) {
-    const root = document.documentElement, fx = document.getElementById("fx");
-    if (!u) {
-      root.style.removeProperty("--bgimg"); root.style.removeProperty("--title-font"); root.style.removeProperty("--c");
-      document.body.removeAttribute("data-unit");
-      fx.innerHTML = particles("⚓ 💍 🪓 🎩 🦖 ⚡ 🌌 🏛️");
+  function speak(text, rate = 0.98) {
+    if (!text) return;
+    if (!("speechSynthesis" in window)) {
+      toast("La lecture audio n'est pas disponible sur ce navigateur.");
       return;
     }
-    document.body.setAttribute("data-unit", u.id);
-    root.style.setProperty("--c", u.theme);
-    if (u.skin?.bg) root.style.setProperty("--bgimg", u.skin.bg);
-    if (u.skin?.font) root.style.setProperty("--title-font", `"${u.skin.font}", "Cinzel", serif`);
-    fx.innerHTML = particles(u.skin?.particles || u.emoji);
-  }
-  function particles(str) {
-    const em = str.split(/\s+/).filter(Boolean);
-    return Array.from({ length: 14 }, (_, k) => `<span style="left:${(k * 73) % 100}%;animation-delay:${-(k * 2.3) % 20}s;animation-duration:${16 + (k % 5) * 4}s;font-size:${18 + (k % 4) * 8}px">${em[k % em.length]}</span>`).join("");
-  }
-  function unitRank(u) {
-    const r = u.ranks || ["Novice", "Apprenti", "Confirmé", "Expert", "Maître"];
-    let p = unitProgress(u);
-    if (state.progress[u.id]?.bossWon) p = Math.max(p, 100);
-    return r[Math.min(r.length - 1, Math.floor((p / 100) * (r.length - 1) + 0.0001))];
-  }
-  function unitProgress(u) {
-    const p = state.progress[u.id] || {};
-    const L = (window.LESSONS && window.LESSONS[u.id]) || [];
-    const done = Object.keys(p.ex || {}).length + Object.keys(p.read || {}).length;
-    const total = u.exercises.filter((e) => e.type !== "writing").length + L.length;
-    return Math.round((done / (total || 1)) * 100);
+    try {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = "en-US";
+      u.rate = rate;
+      if (!cachedVoice) cachedVoice = pickEnglishVoice();
+      if (cachedVoice) u.voice = cachedVoice;
+      window.speechSynthesis.speak(u);
+    } catch (e) {}
   }
 
-  // ---------- Sync Google Sheet ----------
-  async function send(record) {
-    const payload = Object.assign({ date: new Date().toISOString(), student: state.name || session?.name || "" }, record);
-    if (!CFG.SHEET_URL) { state.outbox.push(payload); save(); return false; }
-    try {
-      await fetch(CFG.SHEET_URL, { method: "POST", mode: "no-cors", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify({ action: "submit", ...payload }) });
-      return true;
-    } catch (e) {
-      state.outbox.push(payload); save(); return false;
+  function launchConfetti() {
+    const layer = document.getElementById("confettiLayer");
+    if (!layer) return;
+    const u = getUniverse();
+    const colors = [u ? u.accent : "#6366f1", u ? u.accent2 : "#22d3ee", "#22c55e", "#fbbf24", "#f472b6", "#ffffff"];
+    for (let i = 0; i < 42; i++) {
+      const piece = document.createElement("span");
+      piece.className = "confetti-piece";
+      piece.style.left = Math.random() * 100 + "vw";
+      piece.style.background = colors[i % colors.length];
+      piece.style.animationDelay = Math.random() * 0.35 + "s";
+      piece.style.animationDuration = 1.6 + Math.random() * 1.1 + "s";
+      piece.style.setProperty("--drift", (Math.random() - 0.5) * 180 + "px");
+      piece.style.setProperty("--rot", Math.round(Math.random() * 720 - 360) + "deg");
+      layer.appendChild(piece);
+      setTimeout(() => piece.remove(), 3000);
     }
   }
-  async function flushOutbox() {
-    if (!CFG.SHEET_URL || !state.outbox.length) return;
-    const box = state.outbox.splice(0); save();
-    for (const r of box) await send(r);
-  }
-  async function fetchSheet(action) {
-    if (!CFG.SHEET_URL) return null;
-    if (action === "feedback") {
-      const r = await api({ action: "myfeedback" });
-      return r && r.ok ? r : null;
+
+  // ---------- Thème d'univers & Topbar ----------
+  function applyUniverseTheme() {
+    const u = getUniverse();
+    if (!u) return;
+    const root = document.documentElement;
+    root.style.setProperty("--accent", u.accent || "#6366f1");
+    root.style.setProperty("--accent2", u.accent2 || "#22d3ee");
+    if (u.backdropStyle) {
+      root.style.setProperty("--universe-bg", u.backdropStyle);
     }
-    try {
-      const r = await fetch(`${CFG.SHEET_URL}?action=${action}`);
-      return await r.json();
-    } catch (e) { return null; }
+    const img = document.getElementById("topUniversePoster");
+    const nameEl = document.getElementById("topUniverseName");
+    if (img) {
+      img.src = u.poster || "";
+      img.alt = u.name || "";
+    }
+    if (nameEl) {
+      nameEl.textContent = `${u.emoji || "🎬"} ${u.shortName || u.name}`;
+    }
   }
 
-  // ---------- Router ----------
-  const routes = {
-    "": renderHome,
-    unit: renderUnit,
-    review: renderReview,
-    homework: renderHomework,
-    messages: renderMessages,
-    trophies: renderTrophies,
-  };
-  function router() {
-    gameToken++;
-    document.body.classList.toggle("logged-out", !session);
-    if (!session) { applySkin(null); return renderLogin(); }
-    updateHeader();
-    const [, page = "", arg] = (location.hash || "#/").split("/");
-    if (page !== "unit") applySkin(null);
-    (routes[page] || renderHome)(arg);
-    window.scrollTo(0, 0);
+  function updateTopbar() {
+    applyUniverseTheme();
+    const stats = globalStats();
+    const bar = document.getElementById("topProgressBar");
+    const txt = document.getElementById("topProgressText");
+    if (bar) bar.style.width = stats.pct + "%";
+    if (txt) txt.textContent = `${stats.doneCount}/${stats.total} · ${stats.pct}%`;
+
+    const muteBtn = document.getElementById("muteBtn");
+    if (muteBtn) muteBtn.textContent = state.muted ? "🔇" : "🔊";
+
+    const navCourse = document.getElementById("navCourse");
+    if (navCourse) {
+      navCourse.classList.toggle("active", !location.hash || location.hash === "#/");
+    }
   }
-  function updateHeader() {
-    const L = level(state.xp);
-    document.getElementById("userName").textContent = `${state.avatar} ${state.name}`;
-    document.getElementById("xp").textContent = state.xp;
-    document.getElementById("lvl").textContent = L.n;
-    document.getElementById("streak").textContent = state.streak;
-    document.getElementById("muteBtn").textContent = state.muted ? "🔇" : "🔊";
-    setSync(syncStatus);
+
+  function setUniverse(id, silent = false) {
+    const found = getUniverse(id);
+    if (!found) return;
+    state.universeId = found.id;
+    saveState();
+    applyUniverseTheme();
+    if (!silent) {
+      sfx("step");
+      toast(`${found.emoji} Univers changé : ${found.name}`);
+    }
+    closeUniverseModal();
+    render();
   }
-  window.addEventListener("hashchange", router);
 
-  // ---------- Login / inscription (écran d'accueil cinéma) ----------
-  const AVATARS = ["🏴‍☠️", "🧙‍♂️", "🧝", "🪓", "🎩", "🦖", "⚡", "🤖", "⚔️", "🦁", "🐉", "🦅"];
-  const MEDIA = window.MEDIA || {};
-  const posterOf = (u) => MEDIA[u.id]?.poster || "";
-  const ytThumb = (id) => `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
-
-  function renderLogin() {
-    const posters = UNITS.filter(posterOf);
-    const row = (list) => list.concat(list).map((u) => `<div class="mq-item" style="--c:${u.theme}"><img src="${posterOf(u)}" alt="${esc(u.title)}" loading="lazy" referrerpolicy="no-referrer"><span>${u.emoji}</span></div>`).join("");
-    const bgVid = shuffle(UNITS.map((u) => MEDIA[u.id]?.videos?.[0]?.id).filter(Boolean))[0];
-    let mode = "login", pick = AVATARS[0];
-
-    $app.innerHTML = `
-      <div class="splash">
-        ${bgVid ? `<div class="splash-video" inert aria-hidden="true"><iframe src="https://www.youtube-nocookie.com/embed/${bgVid}?autoplay=1&mute=1&controls=0&loop=1&playlist=${bgVid}&modestbranding=1&playsinline=1&rel=0" allow="autoplay; encrypted-media" tabindex="-1" title="bande-annonce"></iframe></div>` : ""}
-        <div class="marquee m1">${row(posters)}</div>
-        <div class="marquee m2">${row(shuffle(posters))}</div>
-        <div class="splash-shade"></div>
-        <div class="splash-card panel">
-          <div class="clap">🎬</div>
-          <h1 class="glow title-anim">${esc(CFG.APP_NAME || "English Quest")}</h1>
-          <p class="splash-sub">Apprends l'anglais dans <b>${UNITS.length} univers</b> de films et séries.<br>Cours, jeux, boss, bandes-annonces.</p>
-          <div class="seg"><button data-m="login" class="on">Se connecter</button><button data-m="register">Créer mon compte</button></div>
-          <div id="authForm"></div>
-          <div id="authMsg" class="auth-msg"></div>
+  // ---------- Modal de sélection d'univers ----------
+  function openUniverseModal() {
+    if (!$modal || !$modalGrid) return;
+    const current = getUniverse();
+    $modalGrid.innerHTML = getUniverses()
+      .map(
+        (u) => `
+      <button type="button" class="universe-tile ${current && current.id === u.id ? "selected" : ""}" data-pick-universe="${esc(u.id)}" style="--u-accent:${esc(u.accent)}">
+        <img src="${esc(u.poster)}" alt="${esc(u.name)}" loading="lazy" />
+        <div class="universe-tile-overlay">
+          <span class="universe-tile-emoji">${esc(u.emoji)}</span>
+          <strong>${esc(u.name)}</strong>
+          <small>${esc(u.tagline)}</small>
         </div>
-      </div>`;
-
-    const draw = () => {
-      $app.querySelectorAll(".seg button").forEach((b) => b.classList.toggle("on", b.dataset.m === mode));
-      const f = document.getElementById("authForm");
-      f.innerHTML = `
-        <input id="uName" type="text" placeholder="Ton prénom ou pseudo" autocomplete="username" maxlength="30" />
-        <input id="uPin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="Code secret (4 chiffres)" autocomplete="${mode === "login" ? "current-password" : "new-password"}" />
-        ${mode === "register" ? `
-          <input id="uPin2" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="Confirme ton code" autocomplete="new-password" />
-          <div class="small">Choisis ton avatar</div>
-          <div class="avatars">${AVATARS.map((a) => `<button type="button" class="av ${a === pick ? "on" : ""}" data-a="${a}">${a}</button>`).join("")}</div>
-          <div class="small hint">⚠️ Retiens bien ton prénom et ton code : ils te permettront de retrouver ta progression sur n'importe quel téléphone ou ordinateur.</div>` : `
-          <div class="small hint">Pas encore de compte ? Clique sur « Créer mon compte ».</div>`}
-        <button class="btn big" id="go">${mode === "login" ? "▶ Entrer dans l'aventure" : "✨ Créer mon compte"}</button>`;
-      f.querySelectorAll(".av").forEach((b) => (b.onclick = () => { pick = b.dataset.a; f.querySelectorAll(".av").forEach((x) => x.classList.toggle("on", x === b)); sfx("click"); }));
-      f.querySelectorAll("input").forEach((i) => (i.onkeydown = (e) => { if (e.key === "Enter") go(); }));
-      f.querySelector("#go").onclick = go;
-      window.focus();
-      f.querySelector("#uName").focus();
-    };
-    const msg = (t, ok) => { const m = document.getElementById("authMsg"); m.textContent = t || ""; m.className = "auth-msg " + (ok ? "ok" : "err"); };
-
-    async function go() {
-      const name = document.getElementById("uName").value.trim();
-      const pin = document.getElementById("uPin").value.trim();
-      if (name.length < 2) return msg("Écris ton prénom ou pseudo (au moins 2 lettres).");
-      if (!/^\d{4}$/.test(pin)) return msg("Le code secret doit faire exactement 4 chiffres.");
-      if (!CFG.SHEET_URL) return msg("L'app n'est pas reliée au Google Sheet (config.js).");
-      const btn = document.getElementById("go"); btn.disabled = true; msg("⏳ Connexion…", true);
-      let res;
-      if (mode === "register") {
-        const pin2 = document.getElementById("uPin2").value.trim();
-        if (pin !== pin2) { btn.disabled = false; return msg("Les deux codes ne sont pas identiques."); }
-        const legacy = readJSON(LEGACY_KEY, null);
-        const start = Object.assign(DEFAULTS(), legacy && legacy.xp ? legacy : {}, { name, avatar: pick });
-        delete start.outbox;
-        res = await api({ action: "register", username: name, name, pin, avatar: pick, data: JSON.stringify(start) });
-        if (res && res.ok && res.token) { if (legacy) localStorage.removeItem(LEGACY_KEY); startSession(res, { name: res.name || name, avatar: pick }); }
-      } else {
-        res = await api({ action: "login", username: name, pin });
-        if (res && res.ok && res.token) startSession(res);
-        else if (res && res.notFound) { mode = "register"; draw(); document.getElementById("uName").value = name; }
-        else if (res && res.needsPin) { mode = "register"; draw(); document.getElementById("uName").value = name; }
-      }
-      if (!res) { btn.disabled = false; return msg("Impossible de joindre le serveur. Vérifie ta connexion internet."); }
-      if (res.ok && !res.token) { btn.disabled = false; return msg("Le serveur n'est pas encore à jour (script Google à redéployer). Préviens " + (CFG.TEACHER_NAME || "ton prof") + " !"); }
-      if (!res.ok) { btn.disabled = false; return msg(res.error || "Erreur."); }
-      msg("");
-      send({ type: mode === "register" ? "inscription" : "connexion", unit: "-", question: mode === "register" ? "Nouveau compte" : "Connexion", answer: state.avatar });
-      confetti(); sfx("level");
-      toast(mode === "register" ? `🎉 Bienvenue ${state.name} ! Ton compte est créé.` : `👋 Content de te revoir, ${state.name} !`);
-      router(); checkBadges(); updateBadges();
-    }
-
-    $app.querySelectorAll(".seg button").forEach((b) => (b.onclick = () => { mode = b.dataset.m; msg(""); draw(); }));
-    draw();
+      </button>
+    `
+      )
+      .join("");
+    $modal.classList.remove("hidden");
   }
 
-  // ---------- Home ----------
+  function closeUniverseModal() {
+    if ($modal) $modal.classList.add("hidden");
+  }
+
+  // ---------- VUE 1 : Accueil / Parcours progressif ----------
   function renderHome() {
-    const L = level(state.xp);
-    const nBadges = Object.keys(state.badges).length;
-    const last = UNITS.find((u) => u.id === state.lastUnit);
-    const withVid = UNITS.filter((u) => MEDIA[u.id]?.videos?.length);
-    const day = Math.floor(Date.now() / 864e5);
-    const fu = withVid[day % (withVid.length || 1)];
-    const featured = fu ? { u: fu, v: MEDIA[fu.id].videos[0] } : null;
+    const mods = getModules();
+    const universes = getUniverses();
+    const u = getUniverse();
+    const stats = globalStats();
+    const nextMod = stats.nextModule || mods[0];
+    const previewClip = u && nextMod && u.clips ? u.clips[nextMod.id] : null;
+
+    const ringRadius = 26;
+    const ringCirc = 2 * Math.PI * ringRadius;
+    const ringOffset = ringCirc * (1 - stats.pct / 100);
+
+    const statusText =
+      stats.doneCount === 0
+        ? "Prêt à démarrer ton parcours"
+        : stats.doneCount === stats.total
+        ? "Parcours terminé ! Bravo 🎉"
+        : `Prochaine étape : Chapitre ${nextMod.number}`;
+
     $app.innerHTML = `
-      <section class="panel hero">
-        <div class="hero-top">
-          <div class="hero-avatar">${state.avatar}</div>
-          <div style="flex:1">
-            <h1>Welcome back, ${esc(state.name)}!</h1>
-            <div class="small">Niveau <b>${L.n}</b> · ${esc(L.title)} · encore ${L.toNext} XP avant le niveau ${L.n + 1}</div>
-            <div class="progress xpbar"><div style="width:${L.pct}%"></div></div>
-          </div>
-        </div>
-        <div class="stats">
-          <div class="stat"><b>${state.xp}</b><span>XP</span></div>
-          <div class="stat"><b>🔥 ${state.streak}</b><span>jour${state.streak > 1 ? "s" : ""} de suite</span></div>
-          <a class="stat" href="#/trophies"><b>🏅 ${nBadges}/${BADGES.length}</b><span>badges</span></a>
-          <div class="stat"><b>⚔️ ${UNITS.filter((u) => state.progress[u.id]?.bossWon).length}/${UNITS.length}</b><span>boss vaincus</span></div>
-        </div>
-        ${last ? `<a class="btn" href="#/unit/${last.id}" style="margin-top:14px">▶ Reprendre : ${last.emoji} ${esc(last.title)}</a>` : ""}
-      </section>
-      ${featured ? `
-      <section class="featured" style="--c:${featured.u.theme}">
-        <div class="featured-media" data-vid="${featured.v.id}">
-          <img src="${ytThumb(featured.v.id)}" alt="" referrerpolicy="no-referrer">
-          <button class="play" aria-label="Lire la bande-annonce">▶</button>
-        </div>
-        <div class="featured-info">
-          <div class="small">🎞️ BANDE-ANNONCE DU JOUR</div>
-          <h2>${featured.u.emoji} ${esc(featured.u.title)}</h2>
-          <p class="small">${esc(featured.v.title)}</p>
-          <p>Regarde-la en anglais, puis lance-toi dans la mission : <b>${esc(featured.u.subtitle)}</b>.</p>
-          <a class="btn" href="#/unit/${featured.u.id}">Entrer dans l'univers →</a>
-        </div>
-      </section>` : ""}
-      <h2 class="section-title">🎬 Choisis ton univers</h2>
-      <div class="grid">
-        ${UNITS.map((u) => {
-          const p = unitProgress(u), won = state.progress[u.id]?.bossWon;
-          return `
-          <a class="card movie" href="#/unit/${u.id}" style="--c:${u.theme};--cardbg:${u.skin?.bg || "var(--panel)"};--cf:'${u.skin?.font || "Cinzel"}'">
-            <div class="poster ${posterOf(u) ? "has-img" : ""}">
-              ${posterOf(u) ? `<img src="${posterOf(u)}" alt="${esc(u.title)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}
-              <div class="emoji">${u.emoji}</div>
-              ${won ? `<div class="won" title="Boss vaincu">⚔️</div>` : ""}
-              ${MEDIA[u.id]?.videos?.length ? `<div class="has-trailer">▶ bande-annonce</div>` : ""}
+      <div class="home-view">
+        <section class="hero">
+          <div class="hero-copy">
+            <span class="hero-kicker">Cours d'anglais progressif · Extraits de films</span>
+            <h1>Apprends le vrai anglais,<br/>avec les séries que tu aimes.</h1>
+            <p class="hero-sub">
+              Un parcours clair étape par étape — petits mots essentiels, expressions de tous les jours et mots de liaison — illustré par de courts extraits vidéo de ton univers préféré.
+            </p>
+
+            <div class="hero-cta-row">
+              ${
+                nextMod
+                  ? `<a href="#/module/${esc(nextMod.id)}" class="btn-primary">
+                      ${stats.doneCount > 0 ? `Continuer · Chapitre ${nextMod.number}` : "Commencer le Chapitre 1"} →
+                    </a>`
+                  : ""
+              }
+              <button type="button" class="btn-secondary" id="heroPickUniverse">
+                🎬 Changer de série
+              </button>
             </div>
-            <h3>${esc(u.title)}</h3>
-            <div class="sub">${esc(u.subtitle)}</div>
-            <div class="tagline">« ${esc(u.tagline || "")} »</div>
-            <div class="progress"><div style="width:${p}%"></div></div>
-            <div class="small" style="margin-top:6px">${p}% · Grade : <b>${esc(unitRank(u))}</b></div>
-          </a>`;
-        }).join("")}
-      </div>
-      <h2 class="section-title">🧰 Entraînement</h2>
-      <div class="grid">
-        <a class="card" href="#/review" style="--c:#7d5ba6">
-          <div class="emoji">📜</div><h3>Verbes irréguliers</h3><div class="sub">10 verbes au hasard, illimité</div>
-        </a>
-        <a class="card" href="#/homework" style="--c:#3fb37f">
-          <div class="emoji">✍️</div><h3>Devoirs</h3><div class="sub">Donnés par ${esc(CFG.TEACHER_NAME || "ton prof")}</div>
-        </a>
-        <a class="card" href="#/trophies" style="--c:#d4a84b">
-          <div class="emoji">🏆</div><h3>Salle des trophées</h3><div class="sub">${nBadges} badge${nBadges > 1 ? "s" : ""} débloqué${nBadges > 1 ? "s" : ""}</div>
-        </a>
-      </div>
-      <p class="small" style="margin-top:30px;text-align:center">
-        Connecté en tant que <b>${esc(state.name)}</b> · <a href="#" id="logout">Se déconnecter</a> · <a href="#" id="avatarBtn">Changer d'avatar</a>
-        ${!CFG.SHEET_URL ? ` · <a href="#" id="export">Exporter mes réponses</a>` : ""}
-      </p>`;
-    document.getElementById("logout").onclick = (e) => { e.preventDefault(); if (confirm("Se déconnecter ? Ta progression est sauvegardée, tu la retrouveras avec ton prénom et ton code.")) logout(); };
-    const fm = $app.querySelector(".featured-media");
-    if (fm) fm.onclick = () => playVideo(fm, fm.dataset.vid);
-    document.getElementById("avatarBtn").onclick = (e) => {
-      e.preventDefault();
-      const i = AVATARS.indexOf(state.avatar);
-      state.avatar = AVATARS[(i + 1) % AVATARS.length]; save(); updateHeader(); renderHome();
-    };
-    const ex = document.getElementById("export");
-    if (ex) ex.onclick = (e) => {
-      e.preventDefault();
-      const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
-      const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `english-quest-${state.name}.json`; a.click();
-    };
-  }
 
-  // ---------- Trophées ----------
-  function renderTrophies() {
-    $app.innerHTML = `
-      <div class="unit-head" style="--c:var(--gold)"><a href="#/" class="small">← Retour</a><h1>🏆 Salle des trophées</h1><p>Débloque tous les badges et deviens une légende.</p></div>
-      <div class="badges">${BADGES.map((b) => {
-        const got = state.badges[b.id];
-        return `<div class="badge-card ${got ? "got" : ""}"><div class="be">${got ? b.emoji : "🔒"}</div><b>${esc(b.name)}</b><div class="small">${esc(b.desc)}</div>${got ? `<div class="small">✅ ${new Date(got).toLocaleDateString("fr-FR")}</div>` : ""}</div>`;
-      }).join("")}</div>
-      <h2 class="section-title">🎖️ Tes grades</h2>
-      <div class="panel"><table class="irr"><tr><th>Univers</th><th>Grade</th><th>Progression</th><th>Boss</th></tr>
-      ${UNITS.map((u) => `<tr><td>${u.emoji} ${esc(u.title)}</td><td><b>${esc(unitRank(u))}</b></td><td>${unitProgress(u)}%</td><td>${state.progress[u.id]?.bossWon ? "⚔️ vaincu" : "–"}</td></tr>`).join("")}
-      </table></div>`;
-  }
-
-  // ---------- Unit ----------
-  function renderUnit(id) {
-    const u = unitById(id);
-    if (!u) return renderHome();
-    applySkin(u);
-    state.lastUnit = u.id; state.visited[u.id] = true; save(); checkBadges();
-    $app.innerHTML = `
-      <div class="unit-hero" style="--c:${u.theme}">
-        <a href="#/" class="small">← Tous les univers</a>
-        <div class="unit-title">
-          ${posterOf(u) ? `<img class="unit-poster" src="${posterOf(u)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}
-          <span class="big-emoji">${u.emoji}</span><div><h1>${esc(u.title)}</h1><div class="tagline">« ${esc(u.tagline || "")} »</div></div>
-        </div>
-        <p>${esc(u.intro)}</p>
-        <div class="rankline">Grade : <b>${esc(unitRank(u))}</b> · ${unitProgress(u)}% <div class="progress"><div style="width:${unitProgress(u)}%"></div></div></div>
-      </div>
-      <div class="tabs" style="--c:${u.theme}">
-        ${MEDIA[u.id]?.videos?.length ? `<button data-t="cinema">🎞️ Ciné-club</button>` : ""}
-        <button data-t="lesson">📖 Cours</button>
-        <button data-t="vocab">🃏 Vocabulaire</button>
-        <button data-t="quiz">🎯 Quiz</button>
-        <button data-t="ex">⚔️ Exercices</button>
-        ${u.quotes?.length ? `<button data-t="quotes">🎬 Qui a dit ça ?</button>` : ""}
-        <button data-t="boss" class="boss-tab">${u.boss?.emoji || "👹"} Boss</button>
-        <button data-t="write">✍️ Rédaction</button>
-      </div>
-      <div id="tab" style="--c:${u.theme}"></div>`;
-    const tabs = { cinema: tabCinema, lesson: tabLesson, vocab: tabVocab, quiz: tabVocabQuiz, ex: tabExercises, write: tabWriting, quotes: tabQuotes, boss: tabBoss };
-    const btns = $app.querySelectorAll(".tabs button");
-    btns.forEach((b) => (b.onclick = () => {
-      btns.forEach((x) => x.classList.toggle("active", x === b));
-      gameToken++;
-      sfx("click");
-      tabs[b.dataset.t](u, document.getElementById("tab"));
-    }));
-    ([...btns].find((b) => b.dataset.t === "lesson") || btns[0]).click();
-  }
-
-  // --- Lecteur YouTube (chargé seulement au clic, avec repli vers YouTube)
-  function playVideo(box, id) {
-    box.innerHTML = `<iframe src="https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0&cc_load_policy=1&cc_lang_pref=en&hl=en" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen title="vidéo"></iframe>
-      <a class="yt-fallback" href="https://www.youtube.com/watch?v=${id}" target="_blank" rel="noopener">La vidéo ne se lance pas ? Ouvrir sur YouTube ↗</a>`;
-    box.classList.add("playing");
-  }
-
-  // --- Ciné-club : bandes-annonces + mission d'écoute
-  function tabCinema(u, el) {
-    const vids = MEDIA[u.id]?.videos || [];
-    const key = `${u.id}-cinema`;
-    const w = state.writings[key] || {};
-    el.innerHTML = `
-      <div class="panel cinema">
-        <div class="small">🎞️ CINÉ-CLUB · Regarde en anglais (sous-titres anglais si possible)</div>
-        <div class="screen" data-vid="${vids[0].id}">
-          <img src="${ytThumb(vids[0].id)}" alt="" referrerpolicy="no-referrer">
-          <button class="play" aria-label="Lire">▶</button>
-        </div>
-        <h3 class="now">${esc(vids[0].title)}</h3>
-        ${vids.length > 1 ? `<div class="playlist">${vids.map((v, k) => `<button class="pl ${k === 0 ? "on" : ""}" data-k="${k}"><img src="${ytThumb(v.id)}" alt="" referrerpolicy="no-referrer"><span>${esc(v.title)}</span></button>`).join("")}</div>` : ""}
-      </div>
-      <div class="panel ex">
-        <h3 style="margin-top:0">🎧 Mission d'écoute</h3>
-        <ol>
-          <li>Regarde la bande-annonce <b>une première fois</b> sans rien écrire.</li>
-          <li>Regarde-la <b>une deuxième fois</b> et note <b>5 mots ou expressions en anglais</b> que tu as entendus ou lus.</li>
-          <li>Écris <b>3 phrases en anglais</b> : qui sont les personnages ? Que se passe-t-il ? Est-ce que tu as envie de voir le film et pourquoi ?</li>
-        </ol>
-        <textarea id="cineTxt" placeholder="5 words I heard: ...&#10;&#10;In this trailer, ...">${esc(w.text || "")}</textarea>
-        <div class="wc"><span id="cineCnt">0</span> mots ${w.sent ? "· ✅ envoyé le " + new Date(w.sent).toLocaleDateString("fr-FR") : ""}</div>
-        <div class="row" style="justify-content:flex-start;margin-top:10px">
-          <button class="btn" id="cineSend">Envoyer à ${esc(CFG.TEACHER_NAME || "mon prof")} (+20 XP)</button>
-        </div>
-      </div>`;
-    const screen = el.querySelector(".screen");
-    screen.onclick = () => !screen.classList.contains("playing") && playVideo(screen, screen.dataset.vid);
-    el.querySelectorAll(".pl").forEach((b) => (b.onclick = () => {
-      const v = vids[+b.dataset.k];
-      el.querySelectorAll(".pl").forEach((x) => x.classList.toggle("on", x === b));
-      el.querySelector(".now").textContent = v.title;
-      screen.dataset.vid = v.id; playVideo(screen, v.id);
-    }));
-    const ta = el.querySelector("#cineTxt"), cnt = el.querySelector("#cineCnt");
-    const upd = () => { cnt.textContent = words(ta.value); state.writings[key] = { ...(state.writings[key] || {}), text: ta.value }; save(); };
-    ta.oninput = upd; cnt.textContent = words(ta.value);
-    el.querySelector("#cineSend").onclick = async () => {
-      if (words(ta.value) < 15) return toast("Écris au moins 5 mots + 3 phrases !");
-      const first = !state.writings[key].sent;
-      state.writings[key].sent = Date.now(); save();
-      await send({ type: "cine-club", unit: u.id, question: "Mission d'écoute : bande-annonce", answer: ta.value });
-      if (first) addXP(20);
-      confetti(); toast("🎬 Envoyé !" + (first ? " +20 XP" : ""));
-      tabCinema(u, el);
-    };
-  }
-
-  const lessonOf = (u) => (window.LESSONS && window.LESSONS[u.id]) || u.lesson || [];
-  function lessonRead(u) { return ((state.progress[u.id] || {}).read) || {}; }
-
-  function tabLesson(u, el, start) {
-    const L = lessonOf(u);
-    if (!L.length) { el.innerHTML = '<div class="panel">Cours à venir.</div>'; return; }
-    let i = start ?? Math.min((state.progress[u.id] || {}).lastSection || 0, L.length - 1);
-
-    const draw = () => {
-      const read = lessonRead(u);
-      const nRead = Object.keys(read).length;
-      el.innerHTML = `
-        <div class="lesson-layout">
-          <aside class="panel toc">
-            <div class="small"><b>Sommaire</b> · ${nRead}/${L.length} lues</div>
-            <div class="progress"><div style="width:${(nRead / L.length) * 100}%"></div></div>
-            <ol>${L.map((s, k) => `<li class="${k === i ? "cur" : ""}"><a href="#" data-k="${k}">${read[k] ? "✅ " : ""}${esc(s.title.replace(/^\d+\.\s*/, ""))}</a></li>`).join("")}</ol>
-          </aside>
-          <div class="lesson-main">
-            <section class="panel lesson">
-              <div class="small">Partie ${i + 1} / ${L.length}</div>
-              <h2>${esc(L[i].title)}</h2>
-              ${L[i].html}
-            </section>
-            <div class="row lesson-nav">
-              <button class="btn ghost" id="lp" ${i === 0 ? "disabled" : ""}>← Précédent</button>
-              <button class="btn" id="ln">${i === L.length - 1 ? "✅ Terminé : vers le vocabulaire" : "J'ai compris, suite →"}</button>
+            <div class="where-card">
+              <div class="ring-wrap">
+                <svg class="progress-ring" width="64" height="64" viewBox="0 0 64 64" aria-hidden="true">
+                  <circle class="ring-bg" cx="32" cy="32" r="${ringRadius}" />
+                  <circle class="ring-fg" cx="32" cy="32" r="${ringRadius}"
+                    stroke-dasharray="${ringCirc.toFixed(1)}"
+                    stroke-dashoffset="${ringOffset.toFixed(1)}" />
+                </svg>
+                <span class="ring-label">${stats.pct}%</span>
+              </div>
+              <div class="where-text">
+                <div class="where-title">Où j'en suis · <strong>${stats.doneCount}/${stats.total} chapitres</strong></div>
+                <div class="where-sub">${esc(statusText)}</div>
+              </div>
             </div>
           </div>
-        </div>`;
-      el.querySelectorAll(".toc a").forEach((a) => (a.onclick = (e) => { e.preventDefault(); go(+a.dataset.k); }));
-      el.querySelector("#lp").onclick = () => go(i - 1);
-      el.querySelector("#ln").onclick = () => {
-        markRead(i);
-        if (i === L.length - 1) return $app.querySelectorAll(".tabs button")[1].click();
-        go(i + 1);
-      };
-      // Bouton "écouter" sur les exemples en anglais
-      el.querySelectorAll(".lesson blockquote, .lesson .story p").forEach((b) => {
-        const s = document.createElement("button");
-        s.className = "say"; s.title = "Écouter"; s.textContent = "🔊";
-        s.onclick = () => speak(b.innerText.replace("🔊", ""));
-        b.appendChild(s);
-      });
-    };
-    const go = (k) => { i = k; const p = (state.progress[u.id] = state.progress[u.id] || {}); p.lastSection = i; save(); draw(); el.scrollIntoView({ behavior: "smooth" }); };
-    const markRead = (k) => {
-      const p = (state.progress[u.id] = state.progress[u.id] || {});
-      p.read = p.read || {};
-      if (!p.read[k]) {
-        p.read[k] = true; save(); addXP(5); sfx("good");
-        send({ type: "cours-lu", unit: u.id, question: L[k].title, answer: "lu" });
-      }
-    };
-    draw();
-  }
 
-  function speak(text) {
-    if (!("speechSynthesis" in window)) return;
-    const s = new SpeechSynthesisUtterance(text); s.lang = "en-GB"; s.rate = 0.9;
-    speechSynthesis.cancel(); speechSynthesis.speak(s);
-  }
+          ${
+            u
+              ? `
+            <div class="hero-poster-card">
+              <div class="hero-poster-media">
+                <img class="hero-poster" src="${esc(u.poster)}" alt="${esc(u.name)}" />
+                <span class="hero-poster-badge">${esc(u.emoji)} ${esc(u.name)}</span>
+              </div>
+              ${
+                previewClip
+                  ? `
+                <div class="hero-quote-box">
+                  <div class="hero-quote-top">
+                    <span class="hero-quote-label">Extrait du chapitre ${nextMod ? nextMod.number : 1}</span>
+                    <button type="button" class="audio-btn" data-speak="${esc(previewClip.lineEn)}" title="Écouter en anglais">🔊 Écouter</button>
+                  </div>
+                  <p class="hero-quote-en">“${highlightText(previewClip.lineEn, previewClip.focusWords)}”</p>
+                  <p class="hero-quote-fr">${esc(previewClip.lineFr)}</p>
+                </div>
+              `
+                  : ""
+              }
+            </div>
+          `
+              : ""
+          }
+        </section>
 
-  function tabVocab(u, el) {
-    let i = 0;
-    const draw = () => {
-      const v = u.vocab[i];
-      el.innerHTML = `
-        <div class="panel flash-wrap">
-          <div class="small">Carte ${i + 1} / ${u.vocab.length} — clique pour retourner</div>
-          <div class="flash" id="card">
-            <div class="flash-inner">
-              <div class="flash-face"><div class="word">${esc(v.en)}</div><div class="ex">${esc(v.example)}</div></div>
-              <div class="flash-face back"><div class="word">${esc(v.fr)}</div></div>
+        <section class="universe-strip">
+          <div class="section-head">
+            <div>
+              <h2>Choisis ta série ou ton film</h2>
+              <p>Ton cours ne bouge pas — tu peux changer d'univers à tout moment pour varier les extraits.</p>
             </div>
           </div>
-          <div class="row">
-            <button class="btn ghost" id="prev">←</button>
-            <button class="btn ghost" id="say">🔊 Écouter</button>
-            <button class="btn ghost" id="next">→</button>
+          <div class="universe-carousel">
+            ${universes
+              .map(
+                (item, idx) => `
+              <button type="button" class="universe-tile ${u && u.id === item.id ? "selected" : ""}"
+                data-pick-universe="${esc(item.id)}"
+                style="--u-accent:${esc(item.accent)}; --i:${idx}">
+                <img src="${esc(item.poster)}" alt="${esc(item.name)}" loading="lazy" />
+                <div class="universe-tile-overlay">
+                  <span class="universe-tile-emoji">${esc(item.emoji)}</span>
+                  <strong>${esc(item.shortName || item.name)}</strong>
+                  <small>${esc(item.tagline)}</small>
+                </div>
+              </button>
+            `
+              )
+              .join("")}
           </div>
-        </div>
-        <section class="panel"><h3>Liste complète</h3>
-          <table class="irr"><tr><th>English</th><th>Français</th><th>Exemple</th></tr>
-          ${u.vocab.map((x) => `<tr><td><b>${esc(x.en)}</b></td><td>${esc(x.fr)}</td><td><i>${esc(x.example)}</i></td></tr>`).join("")}
-          </table></section>`;
-      el.querySelector("#card").onclick = (e) => e.currentTarget.classList.toggle("flipped");
-      el.querySelector("#prev").onclick = () => { i = (i - 1 + u.vocab.length) % u.vocab.length; draw(); };
-      el.querySelector("#next").onclick = () => { i = (i + 1) % u.vocab.length; draw(); };
-      el.querySelector("#say").onclick = () => speak(`${v.en}. ${v.example}`);
-    };
-    draw();
-  }
+        </section>
 
-  function tabVocabQuiz(u, el) {
-    const qs = shuffle(u.vocab).slice(0, 8);
-    let i = 0, score = 0;
-    const draw = () => {
-      if (i >= qs.length) {
-        addXP(score * 2); if (score >= qs.length - 1) confetti();
-        send({ type: "quiz-vocab", unit: u.id, question: "Quiz vocabulaire", answer: `${score}/${qs.length}`, correct: score === qs.length, score: `${score}/${qs.length}` });
-        el.innerHTML = `<div class="panel" style="text-align:center"><div class="score">Score : ${score} / ${qs.length}</div><p>+${score * 2} XP</p><button class="btn" id="again">Recommencer</button></div>`;
-        el.querySelector("#again").onclick = () => tabVocabQuiz(u, el);
-        return;
-      }
-      const v = qs[i];
-      const fromEn = Math.random() < 0.5;
-      const opts = shuffle([v, ...shuffle(u.vocab.filter((x) => x !== v)).slice(0, 3)]);
-      el.innerHTML = `
-        <div class="panel ex">
-          <div class="small">Question ${i + 1} / ${qs.length}</div>
-          <div class="q" style="font-size:1.3rem">${fromEn ? `Que veut dire <b>« ${esc(v.en)} »</b> ?` : `Comment dit-on <b>« ${esc(v.fr)} »</b> ?`}</div>
-          <div class="opts">${opts.map((o, k) => `<button class="opt" data-k="${k}">${esc(fromEn ? o.fr : o.en)}</button>`).join("")}</div>
-          <div id="fb"></div>
-        </div>`;
-      el.querySelectorAll(".opt").forEach((b) => (b.onclick = () => {
-        const ok = opts[+b.dataset.k] === v;
-        if (ok) score++;
-        sfx(ok ? "good" : "bad");
-        el.querySelectorAll(".opt").forEach((x) => { x.disabled = true; if (opts[+x.dataset.k] === v) x.classList.add("good"); });
-        if (!ok) b.classList.add("bad");
-        el.querySelector("#fb").innerHTML = `<div class="feedback ${ok ? "good" : "bad"}">${ok ? "✅ Correct !" : `❌ C'était « ${esc(v.en)} » = « ${esc(v.fr)} »`}<br><i>${esc(v.example)}</i></div>
-          <div class="row" style="margin-top:12px"><button class="btn" id="nx">Suivant →</button></div>`;
-        el.querySelector("#nx").onclick = () => { i++; draw(); };
-      }));
-    };
-    draw();
-  }
-
-  // --- Exercises
-  function tabExercises(u, el) {
-    const list = u.exercises.map((e, idx) => ({ ...e, idx })).filter((e) => e.type !== "writing");
-    const results = {};
-    el.innerHTML = list.map((e, n) => `<div class="panel ex" id="ex${e.idx}"><div class="q"><span class="num">${n + 1}.</span>${exQuestion(e)}</div><div class="body"></div><div class="fbk"></div></div>`).join("") +
-      `<div class="panel" style="text-align:center"><div class="score" id="sc">Réponds à toutes les questions</div></div>`;
-
-    const finish = (e, ok, given) => {
-      results[e.idx] = ok;
-      sfx(ok ? "good" : "bad");
-      if (ok) floatXP(5, el.querySelector(`#ex${e.idx}`));
-      const box = el.querySelector(`#ex${e.idx} .fbk`);
-      const good = e.type === "mcq" ? e.options[e.answer] : e.type === "order" ? e.answer : (e.answers || [])[0];
-      box.innerHTML = `<div class="feedback ${ok ? "good" : "bad"}">${ok ? "✅ Bien joué !" : `❌ Réponse attendue : <b>${esc(good)}</b>`}${e.explain ? `<br><span class="small">💡 ${esc(e.explain)}</span>` : ""}</div>`;
-      send({ type: "exercice", unit: u.id, question: e.q || e.fr || e.answer, answer: given, correct: ok });
-      const done = Object.keys(results).length;
-      if (done === list.length) {
-        const score = Object.values(results).filter(Boolean).length;
-        const p = (state.progress[u.id] = state.progress[u.id] || {});
-        p.ex = p.ex || {};
-        list.forEach((x) => (p.ex[x.idx] = true));
-        p.best = `${Math.max(parseInt(p.best) || 0, score)}/${list.length}`;
-        if (score === list.length) { p.perfect = true; confetti(150); }
-        else if (score >= list.length * 0.7) confetti(60);
-        save(); addXP(score * 5);
-        send({ type: "bilan", unit: u.id, question: "Score exercices", answer: `${score}/${list.length}`, score: `${score}/${list.length}` });
-        const msg = score === list.length ? "🏆 SANS FAUTE ! Légendaire !" : score >= list.length * 0.7 ? "💪 Très bien joué !" : score >= list.length * 0.5 ? "👍 Pas mal, continue !" : "📖 Relis le cours et retente ta chance !";
-        el.querySelector("#sc").innerHTML = `${msg}<br>Score : ${score} / ${list.length} · +${score * 5} XP<br><button class="btn" id="redo" style="margin-top:10px">Recommencer</button>`;
-        el.querySelector("#redo").onclick = () => tabExercises(u, el);
-      }
-    };
-
-    list.forEach((e) => {
-      const body = el.querySelector(`#ex${e.idx} .body`);
-      if (e.type === "mcq") {
-        body.innerHTML = `<div class="opts">${e.options.map((o, k) => `<button class="opt" data-k="${k}">${esc(o)}</button>`).join("")}</div>`;
-        body.querySelectorAll(".opt").forEach((b) => (b.onclick = () => {
-          const k = +b.dataset.k, ok = k === e.answer;
-          body.querySelectorAll(".opt").forEach((x) => { x.disabled = true; if (+x.dataset.k === e.answer) x.classList.add("good"); });
-          if (!ok) b.classList.add("bad");
-          finish(e, ok, e.options[k]);
-        }));
-      } else if (e.type === "gap" || e.type === "translate") {
-        body.innerHTML = `<div class="inline"><input type="text" placeholder="${e.type === "gap" ? "Ta réponse" : "Ta traduction en anglais"}" /><button class="btn">Valider</button></div>${e.hint ? `<div class="small" style="margin-top:6px">Indice : ${esc(e.hint)}</div>` : ""}`;
-        const inp = body.querySelector("input"), btn = body.querySelector("button");
-        const check = () => {
-          if (!inp.value.trim()) return;
-          const ok = e.answers.some((a) => norm(a) === norm(inp.value));
-          inp.disabled = btn.disabled = true;
-          inp.style.borderColor = ok ? "var(--good)" : "var(--bad)";
-          finish(e, ok, inp.value);
-        };
-        btn.onclick = check; inp.onkeydown = (ev) => { if (ev.key === "Enter") check(); };
-      } else if (e.type === "order") {
-        let picked = [];
-        const pool = shuffle(e.words.map((w, k) => ({ w, k })));
-        const draw = () => {
-          body.innerHTML = `<div class="chips">${picked.map((p) => `<button class="chip" data-k="${p.k}">${esc(p.w)}</button>`).join("") || '<span class="small">Clique sur les mots dans l\'ordre…</span>'}</div>
-            <div class="chips">${pool.filter((p) => !picked.includes(p)).map((p) => `<button class="chip" data-k="${p.k}">${esc(p.w)}</button>`).join("")}</div>
-            <button class="btn" ${picked.length !== e.words.length ? "disabled" : ""}>Valider</button>`;
-          const [top, bottom] = body.querySelectorAll(".chips");
-          top.querySelectorAll(".chip").forEach((c) => (c.onclick = () => { picked = picked.filter((p) => p.k !== +c.dataset.k); draw(); }));
-          bottom.querySelectorAll(".chip").forEach((c) => (c.onclick = () => { picked.push(pool.find((p) => p.k === +c.dataset.k)); draw(); }));
-          body.querySelector(".btn").onclick = () => {
-            const given = picked.map((p) => p.w).join(" ");
-            const ok = norm(given) === norm(e.answer);
-            body.querySelectorAll("button").forEach((b) => (b.disabled = true));
-            finish(e, ok, given);
-          };
-        };
-        draw();
-      }
-    });
-  }
-  function exQuestion(e) {
-    if (e.type === "translate") return `Traduis : <i>« ${esc(e.fr)} »</i>`;
-    if (e.type === "order") return "Remets les mots dans l'ordre :";
-    return esc(e.q).replace(/___/g, "<b>_____</b>");
-  }
-
-  // --- Qui a dit ça ? (citations de films)
-  function tabQuotes(u, el) {
-    const qs = shuffle(u.quotes || []);
-    let i = 0, score = 0;
-    const draw = () => {
-      if (i >= qs.length) {
-        const perfect = score === qs.length;
-        if (perfect) { (state.progress[u.id] = state.progress[u.id] || {}).quotesPerfect = true; save(); confetti(140); }
-        addXP(score * 3);
-        send({ type: "citations", unit: u.id, question: "Qui a dit ça ?", answer: `${score}/${qs.length}`, score: `${score}/${qs.length}` });
-        el.innerHTML = `<div class="panel" style="text-align:center"><div class="big-emoji">🎬</div><div class="score">${perfect ? "Cinéphile absolu !" : "Fin de la séance !"} ${score} / ${qs.length}</div><p>+${score * 3} XP</p><button class="btn" id="again">Rejouer</button></div>`;
-        el.querySelector("#again").onclick = () => tabQuotes(u, el);
-        return;
-      }
-      const q = qs[i];
-      el.innerHTML = `
-        <div class="panel quote-card">
-          <div class="small">Réplique ${i + 1} / ${qs.length}</div>
-          <blockquote class="movie-quote">“${esc(q.quote)}”</blockquote>
-          <div class="row"><button class="btn ghost" id="say">🔊 Écouter</button></div>
-          <div class="q" style="text-align:center">Qui a dit ça ?</div>
-          <div class="opts">${q.options.map((o, k) => `<button class="opt" data-k="${k}">${esc(o)}</button>`).join("")}</div>
-          <div id="fb"></div>
-        </div>`;
-      el.querySelector("#say").onclick = () => speak(q.quote);
-      el.querySelectorAll(".opt").forEach((b) => (b.onclick = () => {
-        const ok = +b.dataset.k === q.answer;
-        if (ok) score++;
-        sfx(ok ? "good" : "bad");
-        el.querySelectorAll(".opt").forEach((x) => { x.disabled = true; if (+x.dataset.k === q.answer) x.classList.add("good"); });
-        if (!ok) b.classList.add("bad");
-        el.querySelector("#fb").innerHTML = `<div class="feedback ${ok ? "good" : "bad"}">${ok ? "✅ Exact !" : `❌ C'était <b>${esc(q.who)}</b>`}</div>
-          <div class="row" style="margin-top:12px"><button class="btn" id="nx">Suivant →</button></div>`;
-        el.querySelector("#nx").onclick = () => { i++; draw(); };
-      }));
-    };
-    draw();
-  }
-
-  // --- Combat de boss : questions mélangées, chrono, 3 vies
-  function tabBoss(u, el) {
-    const boss = u.boss || { name: "The Boss", emoji: "👹", intro: "Un boss t'attend !" };
-    const pool = [];
-    u.exercises.forEach((e) => { if (e.type === "mcq") pool.push({ q: e.q, options: e.options, answer: e.answer, explain: e.explain }); });
-    u.vocab.forEach((v) => {
-      const wrong = shuffle(u.vocab.filter((x) => x !== v)).slice(0, 3).map((x) => x.fr);
-      const options = shuffle([v.fr, ...wrong]);
-      pool.push({ q: `Que veut dire « ${v.en} » ?`, options, answer: options.indexOf(v.fr) });
-    });
-    const rounds = shuffle(pool).slice(0, 12);
-    const BOSS_HP = 10, TIME = 15;
-    let hp = BOSS_HP, lives = 3, i = 0, timer = null, t = TIME, combo = 0, token;
-
-    el.innerHTML = `
-      <div class="panel boss-intro">
-        <div class="boss-big">${boss.emoji}</div>
-        <h2>${esc(boss.name)}</h2>
-        <p>${esc(boss.intro)}</p>
-        <p class="small">⚔️ Chaque bonne réponse inflige des dégâts (un combo en inflige plus). ❤️ Tu as 3 vies. ⏱️ ${TIME} secondes par question.</p>
-        <button class="btn big" id="fight">⚔️ COMBATTRE</button>
-        ${state.progress[u.id]?.bossWon ? `<p class="small">Déjà vaincu ✅, mais tu peux recommencer pour l'XP.</p>` : ""}
-      </div>`;
-    el.querySelector("#fight").onclick = () => { token = ++gameToken; sfx("level"); round(); };
-
-    const end = (won) => {
-      clearInterval(timer);
-      if (won) {
-        const p = (state.progress[u.id] = state.progress[u.id] || {});
-        const first = !p.bossWon; p.bossWon = true; save();
-        confetti(200); sfx("level");
-        addXP(first ? 100 : 30);
-        send({ type: "boss", unit: u.id, question: `Boss : ${boss.name}`, answer: `Victoire (${lives} vie(s) restante(s))`, correct: true });
-        el.innerHTML = `<div class="panel boss-intro win"><div class="boss-big defeated">${boss.emoji}</div><h2>VICTOIRE !</h2><p>${esc(boss.name)} est vaincu. Ton grade : <b>${esc(unitRank(u))}</b></p><p>+${first ? 100 : 30} XP</p><button class="btn" id="again">Rejouer</button></div>`;
-      } else {
-        sfx("bad");
-        send({ type: "boss", unit: u.id, question: `Boss : ${boss.name}`, answer: `Défaite (boss à ${hp}/${BOSS_HP} PV)`, correct: false });
-        el.innerHTML = `<div class="panel boss-intro lose"><div class="boss-big">${boss.emoji}</div><h2>DÉFAITE…</h2><p>${esc(boss.name)} s'en sort cette fois. Révise le cours et reviens plus fort !</p><button class="btn" id="again">Revanche ⚔️</button></div>`;
-      }
-      el.querySelector("#again").onclick = () => tabBoss(u, el);
-    };
-
-    function round() {
-      if (token !== gameToken) return clearInterval(timer);
-      if (hp <= 0) return end(true);
-      if (lives <= 0 || i >= rounds.length) return end(hp <= 0);
-      const r = rounds[i]; t = TIME;
-      el.innerHTML = `
-        <div class="panel boss-arena">
-          <div class="arena-top">
-            <div class="fighter"><div class="avatar-big">${state.avatar}</div><div>${"❤️".repeat(lives)}${"🖤".repeat(3 - lives)}</div></div>
-            <div class="vs">VS</div>
-            <div class="fighter"><div class="avatar-big boss-anim" id="bossFace">${boss.emoji}</div><div class="hpbar"><div style="width:${(hp / BOSS_HP) * 100}%"></div></div><div class="small">${esc(boss.name)} · ${hp}/${BOSS_HP} PV</div></div>
+        <section class="path-section">
+          <div class="section-head">
+            <div>
+              <h2>Ton parcours progressif</h2>
+              <p>6 chapitres simples et concrets pour parler et comprendre l'anglais de tous les jours.</p>
+            </div>
           </div>
-          <div class="timer"><div id="tbar"></div></div>
-          ${combo >= 2 ? `<div class="combo">🔥 COMBO x${combo}</div>` : ""}
-          <div class="q" style="font-size:1.2rem;text-align:center">${esc(r.q).replace(/___/g, "<b>_____</b>")}</div>
-          <div class="opts">${r.options.map((o, k) => `<button class="opt" data-k="${k}">${esc(o)}</button>`).join("")}</div>
-          <div id="fb"></div>
-        </div>`;
-      const bar = el.querySelector("#tbar");
-      clearInterval(timer);
-      timer = setInterval(() => {
-        if (token !== gameToken) return clearInterval(timer);
-        t -= 0.1; bar.style.width = (t / TIME) * 100 + "%";
-        if (t <= 0) { clearInterval(timer); answer(-1); }
-      }, 100);
-      el.querySelectorAll(".opt").forEach((b) => (b.onclick = () => answer(+b.dataset.k)));
-      function answer(k) {
-        clearInterval(timer);
-        const ok = k === r.answer;
-        el.querySelectorAll(".opt").forEach((x) => { x.disabled = true; if (+x.dataset.k === r.answer) x.classList.add("good"); });
-        if (ok) {
-          combo++; const dmg = combo >= 3 ? 2 : 1; hp = Math.max(0, hp - dmg);
-          sfx("hit"); el.querySelector("#bossFace").classList.add("hit");
-          el.querySelector("#fb").innerHTML = `<div class="feedback good">💥 Touché ! -${dmg} PV${dmg > 1 ? " (combo !)" : ""}</div>`;
-        } else {
-          combo = 0; lives--;
-          sfx("bad"); el.querySelector(".boss-arena").classList.add("shake");
-          if (k >= 0) el.querySelector(`.opt[data-k="${k}"]`).classList.add("bad");
-          el.querySelector("#fb").innerHTML = `<div class="feedback bad">${k < 0 ? "⏱️ Trop lent !" : "🩸 Raté !"} Tu perds une vie.${r.explain ? `<br><span class="small">💡 ${esc(r.explain)}</span>` : ""}</div>`;
-        }
-        i++;
-        setTimeout(round, ok ? 900 : 2200);
-      }
-    }
+
+          <div class="modules-grid">
+            ${mods
+              .map((m, idx) => {
+                const pct = moduleCompletion(m.id);
+                const done = isModuleDone(m.id);
+                const isCurrent = !done && nextMod && nextMod.id === m.id;
+                const statusClass = done ? "done" : isCurrent ? "current" : "upcoming";
+                const statusLabel = done ? "Terminé ✓" : isCurrent ? "En cours" : pct > 0 ? `${pct}%` : "À découvrir";
+                return `
+                  <a href="#/module/${esc(m.id)}" class="module-card ${statusClass}" style="--m-color:${esc(m.color || "var(--accent)")}; --i:${idx}">
+                    <div class="module-top">
+                      <span class="module-num">Chapitre ${m.number}</span>
+                      <span class="module-status">${esc(statusLabel)}</span>
+                    </div>
+                    <div class="module-icon">${esc(m.icon)}</div>
+                    <div class="module-level">${esc(m.level)} · ${esc(m.duration || "8 min")}</div>
+                    <h3>${esc(m.title)}</h3>
+                    <p>${esc(m.subtitle)}</p>
+                    <div class="module-bottom">
+                      <div class="module-mini-bar">
+                        <div class="module-mini-fill" style="width:${pct}%"></div>
+                      </div>
+                      <span class="module-go">${done ? "Revoir →" : "Ouvrir →"}</span>
+                    </div>
+                  </a>
+                `;
+              })
+              .join("")}
+          </div>
+        </section>
+      </div>
+    `;
+
+    const pickBtn = document.getElementById("heroPickUniverse");
+    if (pickBtn) pickBtn.addEventListener("click", openUniverseModal);
   }
 
-  // --- Writing (texte libre corrigé par le prof)
-  function tabWriting(u, el) {
-    const items = u.exercises.filter((e) => e.type === "writing");
-    el.innerHTML = items.map((e, n) => {
-      const key = `${u.id}-${n}`, w = state.writings[key] || {};
-      return `<div class="panel ex">
-        <div class="q">✍️ ${esc(e.prompt)}</div>
-        <textarea data-key="${key}" placeholder="Write in English here...">${esc(w.text || "")}</textarea>
-        <div class="wc"><span class="cnt">0</span> mots (minimum ${e.minWords || 0}) ${w.sent ? "· ✅ envoyé le " + new Date(w.sent).toLocaleDateString("fr-FR") : ""}</div>
-        <div class="row" style="justify-content:flex-start;margin-top:10px">
-          <button class="btn send">Envoyer à ${esc(CFG.TEACHER_NAME || "mon prof")}</button>
-          <span class="small">Ton brouillon est sauvegardé automatiquement.</span>
-        </div></div>`;
-    }).join("") || '<div class="panel">Pas de rédaction pour cette unité.</div>';
-    el.querySelectorAll(".ex").forEach((box, n) => {
-      const e = items[n], ta = box.querySelector("textarea"), key = ta.dataset.key, cnt = box.querySelector(".cnt");
-      const upd = () => { cnt.textContent = words(ta.value); state.writings[key] = { ...(state.writings[key] || {}), text: ta.value }; save(); };
-      ta.oninput = upd; upd();
-      box.querySelector(".send").onclick = async () => {
-        if (words(ta.value) < (e.minWords || 0)) return toast(`Encore un effort : au moins ${e.minWords} mots !`);
-        state.writings[key].sent = Date.now(); save();
-        const ok = await send({ type: "redaction", unit: u.id, question: e.prompt, answer: ta.value });
-        addXP(30); confetti();
-        toast(ok ? "📨 Envoyé ! +30 XP" : "Enregistré (sera envoyé dès que la connexion au Sheet est configurée)");
-        tabWriting(u, el);
-      };
-    });
-  }
+  // ---------- VUE 2 : Chapitre / Leçon guidée en 4 étapes ----------
+  let activeLesson = {
+    moduleId: null,
+    step: 0, // 0: clip, 1: cards, 2: expr, 3: practice
+    quickChecked: null,
+    exIndex: 0,
+    exScore: 0,
+    exAnswered: false,
+    exFinished: false,
+    orderPicked: [],
+    orderPool: [],
+  };
 
-  // ---------- Review: irregular verbs ----------
-  function renderReview() {
-    const verbs = shuffle(window.IRREGULAR_VERBS || []).slice(0, 10);
-    let i = 0, score = 0;
-    $app.innerHTML = `<div class="unit-head" style="--c:#7d5ba6"><a href="#/" class="small">← Retour</a><h1>📜 Verbes irréguliers</h1><p>Donne le prétérit et le participe passé. 10 verbes au hasard à chaque partie.</p></div><div id="rv" style="--c:#7d5ba6"></div>`;
-    const el = document.getElementById("rv");
-    const draw = () => {
-      if (i >= verbs.length) {
-        addXP(score * 3);
-        send({ type: "irreguliers", unit: "review", question: "Verbes irréguliers", answer: `${score}/${verbs.length}`, score: `${score}/${verbs.length}` });
-        el.innerHTML = `<div class="panel" style="text-align:center"><div class="score">${score} / ${verbs.length}</div><p>+${score * 3} XP</p><button class="btn" id="again">Rejouer</button></div>`;
-        return (el.querySelector("#again").onclick = renderReview);
-      }
-      const [base, pret, part, fr] = verbs[i];
-      el.innerHTML = `<div class="panel ex">
-        <div class="small">${i + 1} / ${verbs.length}</div>
-        <div class="q" style="font-size:1.4rem"><b>${esc(base)}</b> <span class="small">(${esc(fr)})</span></div>
-        <div class="inline"><input id="p1" type="text" placeholder="Prétérit" /><input id="p2" type="text" placeholder="Participe passé" /><button class="btn" id="ok">Valider</button></div>
-        <div id="fb"></div></div>`;
-      const p1 = el.querySelector("#p1"); p1.focus();
-      const check = () => {
-        const ok1 = pret.split("/").some((x) => norm(x) === norm(p1.value));
-        const ok2 = norm(part) === norm(el.querySelector("#p2").value);
-        const ok = ok1 && ok2; if (ok) score++;
-        sfx(ok ? "good" : "bad");
-        el.querySelector("#fb").innerHTML = `<div class="feedback ${ok ? "good" : "bad"}">${ok ? "✅" : "❌"} ${esc(base)} – <b>${esc(pret)}</b> – <b>${esc(part)}</b></div><div class="row" style="margin-top:10px"><button class="btn" id="nx">Suivant →</button></div>`;
-        el.querySelector("#ok").disabled = true;
-        const nx = el.querySelector("#nx"); nx.focus(); nx.onclick = () => { i++; draw(); };
-      };
-      el.querySelector("#ok").onclick = check;
-      el.querySelectorAll("input").forEach((x) => (x.onkeydown = (ev) => { if (ev.key === "Enter") check(); }));
-    };
-    draw();
-  }
-
-  // ---------- Homework (défini par le prof dans le Google Sheet) ----------
-  async function renderHomework() {
-    $app.innerHTML = `<div class="unit-head" style="--c:#3fb37f"><a href="#/" class="small">← Retour</a><h1>✍️ Devoirs</h1><p>Les devoirs donnés par ${esc(CFG.TEACHER_NAME || "ton prof")}.</p></div><div id="hw" style="--c:#3fb37f"><div class="panel">Chargement…</div></div>`;
-    const el = document.getElementById("hw");
-    const data = await fetchSheet("homework");
-    if (!data) {
-      el.innerHTML = `<div class="panel">${CFG.SHEET_URL ? "Impossible de charger les devoirs pour le moment." : "Les devoirs apparaîtront ici quand le Google Sheet sera connecté (voir README)."}</div>`;
+  function openLesson(moduleId, resetStep = true) {
+    const mod = getModule(moduleId);
+    if (!mod) {
+      location.hash = "#/";
       return;
     }
-    const list = (data.homework || []).filter((h) => h.id && String(h.active).toLowerCase() !== "non");
-    if (!list.length) { el.innerHTML = `<div class="panel">🎉 Aucun devoir pour l'instant !</div>`; return; }
-    el.innerHTML = list.map((h) => {
-      const draft = state.homeworkDone[h.id] || {};
-      return `<div class="panel ex" data-id="${esc(h.id)}">
-        <h3 style="margin-top:0">${esc(h.title)}</h3>
-        ${h.due ? `<div class="small">📅 À rendre pour le ${esc(new Date(h.due).toLocaleDateString("fr-FR"))}</div>` : ""}
-        <p style="white-space:pre-wrap">${esc(h.instructions)}</p>
-        <textarea placeholder="Ta réponse...">${esc(draft.text || "")}</textarea>
-        <div class="row" style="justify-content:flex-start;margin-top:10px">
-          <button class="btn">${draft.sent ? "Renvoyer" : "Envoyer"}</button>
-          <span class="small">${draft.sent ? "✅ envoyé le " + new Date(draft.sent).toLocaleDateString("fr-FR") : ""}</span>
-        </div></div>`;
-    }).join("");
-    el.querySelectorAll(".ex").forEach((box) => {
-      const id = box.dataset.id, ta = box.querySelector("textarea"), h = list.find((x) => String(x.id) === id);
-      ta.oninput = () => { state.homeworkDone[id] = { ...(state.homeworkDone[id] || {}), text: ta.value }; save(); };
-      box.querySelector(".btn").onclick = async () => {
-        if (!ta.value.trim()) return toast("Ta réponse est vide !");
-        state.homeworkDone[id] = { text: ta.value, sent: Date.now() }; save();
-        await send({ type: "devoir", unit: "devoir-" + id, question: h.title, answer: ta.value });
-        addXP(40); toast("📨 Devoir envoyé ! +40 XP"); renderHomework();
+    state.lastModuleId = moduleId;
+    saveState();
+
+    if (resetStep || activeLesson.moduleId !== moduleId) {
+      activeLesson = {
+        moduleId,
+        step: 0,
+        quickChecked: null,
+        exIndex: 0,
+        exScore: 0,
+        exAnswered: false,
+        exFinished: false,
+        orderPicked: [],
+        orderPool: [],
       };
-    });
+    }
+    renderLesson();
   }
 
-  // ---------- Corrections ----------
-  async function renderMessages() {
-    $app.innerHTML = `<div class="unit-head" style="--c:var(--gold)"><a href="#/" class="small">← Retour</a><h1>📬 Corrections</h1><p>Les retours de ${esc(CFG.TEACHER_NAME || "ton prof")} sur tes rédactions et devoirs.</p></div><div id="ms"><div class="panel">Chargement…</div></div>`;
-    const el = document.getElementById("ms");
-    const data = await fetchSheet("feedback");
-    if (!data) { el.innerHTML = `<div class="panel">${CFG.SHEET_URL ? "Impossible de charger les corrections." : "Les corrections apparaîtront ici quand le Google Sheet sera connecté."}</div>`; return; }
-    const list = (data.feedback || []).reverse();
-    state.seenFeedback = list.length; save(); updateBadges(0, 0);
-    el.innerHTML = list.length ? list.map((f) => `
-      <div class="panel msg">
-        <div class="meta">${esc(new Date(f.date).toLocaleDateString("fr-FR"))} · ${esc(f.unit)} ${f.grade ? ` · <b style="color:var(--gold)">Note : ${esc(f.grade)}</b>` : ""}</div>
-        <div class="small" style="margin-top:6px">${esc(f.question)}</div>
-        <div class="answer">${esc(f.answer)}</div>
-        <div class="corr">💬 ${esc(f.correction)}</div>
-      </div>`).join("") : `<div class="panel">Pas encore de correction. Envoie une rédaction !</div>`;
+  function renderLesson() {
+    const mod = getModule(activeLesson.moduleId);
+    if (!mod) return renderHome();
+    const u = getUniverse();
+    const universes = getUniverses();
+    const prog = modProg(mod.id);
+
+    // Marquer la consultation des étapes passives
+    if (activeLesson.step === 1 && !prog.cards) {
+      prog.cards = true;
+      saveState();
+      updateTopbar();
+    }
+    if (activeLesson.step === 2 && !prog.expr) {
+      prog.expr = true;
+      saveState();
+      updateTopbar();
+    }
+
+    const steps = [
+      { idx: 0, icon: "🎬", label: "Extrait vidéo", done: prog.clip },
+      { idx: 1, icon: "💡", label: "Le cours", done: prog.cards },
+      { idx: 2, icon: "💬", label: "Expressions", done: prog.expr },
+      { idx: 3, icon: "⚡", label: "Pratique", done: prog.practice },
+    ];
+
+    $app.innerHTML = `
+      <div class="lesson-view">
+        <div class="lesson-header">
+          <div class="lesson-header-left">
+            <a href="#/" class="btn-ghost">← Retour au parcours</a>
+            <div class="lesson-title-wrap">
+              <span class="lesson-kicker">Chapitre ${mod.number} · ${esc(mod.level)}</span>
+              <h1>${esc(mod.icon)} ${esc(mod.title)}</h1>
+              <p class="lesson-goal">${esc(mod.goal)}</p>
+            </div>
+          </div>
+
+          <div class="inline-universe-switcher" aria-label="Changer d'extrait de film">
+            <span class="switcher-label">Extrait :</span>
+            <div class="switcher-chips">
+              ${universes
+                .map(
+                  (item) => `
+                <button type="button" class="switcher-chip ${u && u.id === item.id ? "active" : ""}"
+                  data-pick-universe="${esc(item.id)}" title="${esc(item.name)}">
+                  <span>${esc(item.emoji)}</span>
+                  <span class="chip-name">${esc(item.shortName || item.name)}</span>
+                </button>
+              `
+                )
+                .join("")}
+            </div>
+          </div>
+        </div>
+
+        <nav class="stepper" aria-label="Étapes du chapitre">
+          ${steps
+            .map(
+              (s) => `
+            <button type="button" class="step-tab ${activeLesson.step === s.idx ? "active" : ""} ${s.done ? "done" : ""}" data-go-step="${s.idx}">
+              <span class="step-num">${s.done ? "✓" : s.idx + 1}</span>
+              <span class="step-ico">${s.icon}</span>
+              <span class="step-label">${s.label}</span>
+            </button>
+          `
+            )
+            .join("")}
+        </nav>
+
+        <section class="step-panel" id="stepPanel">
+          ${renderStepBody(mod, u)}
+        </section>
+
+        <div class="lesson-footer">
+          <button type="button" class="btn-ghost" id="prevStepBtn" ${activeLesson.step === 0 ? "disabled" : ""}>
+            ← Étape précédente
+          </button>
+          ${
+            activeLesson.step < 3
+              ? `<button type="button" class="btn-primary" id="nextStepBtn">Étape suivante →</button>`
+              : `<a href="#/" class="btn-secondary">Retour au parcours</a>`
+          }
+        </div>
+      </div>
+    `;
+
+    bindStepEvents(mod, u);
   }
 
-  async function updateBadges(hw, fb) {
-    const set = (id, n) => { const b = document.getElementById(id); b.textContent = n; b.classList.toggle("hidden", !n); };
-    if (hw !== undefined) { set("hwBadge", hw); set("fbBadge", fb); return; }
-    if (!CFG.SHEET_URL || !session) return;
-    const [h, f] = await Promise.all([fetchSheet("homework"), fetchSheet("feedback")]);
-    const pending = (h?.homework || []).filter((x) => x.id && String(x.active).toLowerCase() !== "non" && !state.homeworkDone[x.id]?.sent).length;
-    const newFb = Math.max(0, (f?.feedback || []).length - (state.seenFeedback || 0));
-    set("hwBadge", pending); set("fbBadge", newFb);
+  function renderStepBody(mod, u) {
+    if (activeLesson.step === 0) return renderClipStep(mod, u);
+    if (activeLesson.step === 1) return renderCardsStep(mod);
+    if (activeLesson.step === 2) return renderExpressionsStep(mod);
+    return renderPracticeStep(mod);
   }
 
-  // ---------- Boot ----------
-  document.getElementById("appName").textContent = CFG.APP_NAME || "English Quest";
-  document.title = CFG.APP_NAME || "English Quest";
-  document.getElementById("muteBtn").onclick = () => { state.muted = !state.muted; save(); updateHeader(); };
-  loadFonts();
-  if (session) updateStreak();
-  router();
-  if (session && CFG.SHEET_URL) {
-    api({ action: "load" }).then((r) => {
-      if (r && r.auth === false) { toast("Session expirée : reconnecte-toi."); return logout(true); }
-      if (r && r.ok && r.data) {
-        let cloud = {}; try { cloud = JSON.parse(r.data); } catch (e) {}
-        if ((cloud.xp || 0) > (state.xp || 0)) { loadState(Object.assign({}, cloud, { outbox: state.outbox })); save(); router(); toast("☁️ Progression récupérée depuis ton compte"); }
-        else if ((cloud.xp || 0) < (state.xp || 0)) cloudSave();
+  // ----- Étape 1 : Extrait vidéo court + petite phrase -----
+  function renderClipStep(mod, u) {
+    const clip = u && u.clips ? u.clips[mod.id] : null;
+    if (!clip) {
+      return `<div class="empty-box">Aucun extrait configuré pour cet univers sur ce chapitre.</div>`;
+    }
+    const duration = Math.max(4, (clip.end || 20) - (clip.start || 0));
+    const fmtSec = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
+    const embedUrl = `https://www.youtube-nocookie.com/embed/${encodeURIComponent(clip.videoId)}?start=${clip.start || 0}&end=${clip.end || 20}&rel=0&modestbranding=1&cc_load_policy=1&cc_lang_pref=en`;
+    const ytUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(clip.videoId)}&t=${clip.start || 0}s`;
+    const qc = clip.quickCheck;
+    const picked = activeLesson.quickChecked;
+
+    return `
+      <div class="clip-stage">
+        <div class="video-column">
+          <div class="video-frame-wrap">
+            <iframe
+              id="clipIframe"
+              src="${embedUrl}"
+              title="${esc(u.name)} — ${esc(clip.clipTitle || "Extrait court")}"
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+              allowfullscreen
+            ></iframe>
+          </div>
+          <div class="video-controls">
+            <span class="clip-meta-pill">🎯 Synchronisé · ${fmtSec(clip.start || 0)} → ${fmtSec(clip.end || 20)} (${duration}s)</span>
+            <div class="video-btns">
+              <button type="button" class="btn-secondary" id="replayClipBtn">↺ Rejouer l'extrait</button>
+              <a href="${ytUrl}" target="_blank" rel="noopener" class="btn-ghost">Ouvrir sur YouTube ↗</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="quote-card">
+          <div class="quote-head">
+            <img class="quote-poster" src="${esc(u.poster)}" alt="${esc(u.name)}" />
+            <div>
+              <span class="quote-universe">${esc(u.emoji)} ${esc(u.name)}</span>
+              <div class="quote-speaker">Réplique · ${esc(clip.speaker || "Extrait")}</div>
+            </div>
+          </div>
+
+          <blockquote class="quote-en">“${highlightText(clip.lineEn, clip.focusWords)}”</blockquote>
+          <p class="quote-fr">${esc(clip.lineFr)}</p>
+
+          <div class="audio-row">
+            <button type="button" class="audio-btn" data-speak="${esc(clip.lineEn)}">🔊 Écouter la phrase</button>
+            <button type="button" class="audio-btn slow" data-speak-slow="${esc(clip.lineEn)}">🐢 Version lente</button>
+          </div>
+
+          <div class="breakdown-box">
+            <h3>Ce qu'il faut repérer en anglais</h3>
+            <div class="breakdown-list">
+              ${(clip.breakdown || [])
+                .map(
+                  (b) => `
+                <div class="breakdown-item">
+                  <span class="bd-token">${esc(b.token)}</span>
+                  <span class="bd-arrow">→</span>
+                  <span class="bd-meaning">${esc(b.meaning)}</span>
+                </div>
+              `
+                )
+                .join("")}
+            </div>
+          </div>
+
+          ${
+            qc
+              ? `
+            <div class="quick-check">
+              <div class="quick-check-title">🎯 Mini-déclic sur la langue</div>
+              <p class="quick-check-q">${esc(qc.question)}</p>
+              <div class="quick-choices">
+                ${(qc.choices || [])
+                  .map((c, idx) => {
+                    let cls = "choice-btn";
+                    if (picked !== null) {
+                      if (idx === qc.answer) cls += " correct";
+                      else if (idx === picked) cls += " wrong";
+                    }
+                    return `<button type="button" class="${cls}" data-qc-pick="${idx}" ${picked !== null ? "disabled" : ""}>${esc(c)}</button>`;
+                  })
+                  .join("")}
+              </div>
+              ${
+                picked !== null
+                  ? `<div class="feedback-box ${picked === qc.answer ? "ok" : "bad"}">
+                      <strong>${picked === qc.answer ? "Bien vu !" : "Presque !"}</strong> ${esc(qc.explain)}
+                    </div>`
+                  : ""
+              }
+            </div>
+          `
+              : ""
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  // ----- Étape 2 : Cartes de cours claires et mémorables -----
+  function renderCardsStep(mod) {
+    const cards = mod.cards || [];
+    return `
+      <div class="step-intro">
+        <h2>Les mots clés à maîtriser</h2>
+        <p>Clique sur 🔊 pour entendre la prononciation, et retiens surtout l'astuce visuelle de chaque carte.</p>
+      </div>
+      <div class="cards-deck">
+        ${cards
+          .map(
+            (c, idx) => `
+          <article class="lesson-card" style="--i:${idx}">
+            <div class="card-head">
+              <div>
+                <div class="card-word">${esc(c.word)}</div>
+                ${c.phonetic ? `<div class="card-phonetic">${esc(c.phonetic)}</div>` : ""}
+              </div>
+              <button type="button" class="audio-btn" data-speak="${esc(c.word)}" title="Écouter le mot">🔊</button>
+            </div>
+
+            <div class="card-meaning">${esc(c.meaning)}</div>
+
+            ${c.trick ? `<div class="card-trick"><span>💡 Astuce :</span> ${esc(c.trick)}</div>` : ""}
+
+            <div class="card-examples">
+              ${(c.examples || [])
+                .map(
+                  (ex) => `
+                <div class="example-row">
+                  <button type="button" class="mini-audio" data-speak="${esc(ex.en)}" title="Écouter l'exemple">🔊</button>
+                  <div>
+                    <div class="ex-en">${highlightText(ex.en, ex.highlight || c.word)}</div>
+                    <div class="ex-fr">${esc(ex.fr)}</div>
+                  </div>
+                </div>
+              `
+                )
+                .join("")}
+            </div>
+
+            ${c.pitfall ? `<div class="card-pitfall">⚠️ ${esc(c.pitfall)}</div>` : ""}
+          </article>
+        `
+          )
+          .join("")}
+      </div>
+    `;
+  }
+
+  // ----- Étape 3 : Expressions du quotidien -----
+  function renderExpressionsStep(mod) {
+    const exprs = mod.expressions || [];
+    return `
+      <div class="step-intro">
+        <h2>Expressions clés pour discuter tous les jours</h2>
+        <p>Des tournures courtes et naturelles que les anglophones utilisent dans toutes les conversations.</p>
+      </div>
+      <div class="expressions-grid">
+        ${exprs
+          .map(
+            (e, idx) => `
+          <article class="expr-card" style="--i:${idx}">
+            <div class="expr-head">
+              <div>
+                <div class="expr-en">${esc(e.en)}</div>
+                <div class="expr-fr">${esc(e.fr)}</div>
+              </div>
+              <div class="expr-audio-btns">
+                <button type="button" class="audio-btn" data-speak="${esc(e.en)}" title="Écouter">🔊</button>
+                <button type="button" class="audio-btn slow" data-speak-slow="${esc(e.en)}" title="Écouter lentement">🐢</button>
+              </div>
+            </div>
+            ${e.usage ? `<p class="expr-usage">${esc(e.usage)}</p>` : ""}
+            ${
+              e.dialogue
+                ? `
+              <div class="expr-dialogue">
+                <div class="bubble bubble-a"><span>A</span> ${esc(e.dialogue.a)}</div>
+                <div class="bubble bubble-b"><span>B</span> ${highlightText(e.dialogue.b, e.en)}</div>
+              </div>
+            `
+                : ""
+            }
+          </article>
+        `
+          )
+          .join("")}
+      </div>
+    `;
+  }
+
+  // ----- Étape 4 : Pratique progressive -----
+  function initOrderExercise(ex) {
+    if (ex.type === "order") {
+      activeLesson.orderPicked = [];
+      activeLesson.orderPool = shuffle(ex.words.map((w, i) => ({ id: i, text: w })));
+    }
+  }
+
+  function renderPracticeStep(mod) {
+    const exs = mod.exercises || [];
+    if (!exs.length) return `<div class="empty-box">Aucun exercice disponible.</div>`;
+
+    if (activeLesson.exFinished) {
+      const mods = getModules();
+      const idx = mods.findIndex((m) => m.id === mod.id);
+      const nextMod = idx >= 0 && idx + 1 < mods.length ? mods[idx + 1] : null;
+      const pct = Math.round((activeLesson.exScore / exs.length) * 100);
+
+      return `
+        <div class="celebrate-card">
+          <div class="celebrate-badge">${pct >= 70 ? "🎉" : "💪"}</div>
+          <h2>${pct >= 70 ? "Chapitre validé !" : "Bien joué, continue comme ça !"}</h2>
+          <p class="celebrate-score">Score : <strong>${activeLesson.exScore} / ${exs.length}</strong> (${pct}%)</p>
+          <p class="celebrate-sub">Ta progression est sauvegardée automatiquement.</p>
+          <div class="celebrate-actions">
+            <button type="button" class="btn-secondary" id="retryPracticeBtn">↺ Refaire les exercices</button>
+            ${
+              nextMod
+                ? `<a href="#/module/${esc(nextMod.id)}" class="btn-primary">Chapitre suivant : ${esc(nextMod.title)} →</a>`
+                : `<a href="#/" class="btn-primary">Voir mon parcours complet →</a>`
+            }
+          </div>
+        </div>
+      `;
+    }
+
+    const ex = exs[activeLesson.exIndex];
+    if (ex.type === "order" && activeLesson.orderPool.length === 0 && activeLesson.orderPicked.length === 0) {
+      initOrderExercise(ex);
+    }
+
+    const barPct = Math.round((activeLesson.exIndex / exs.length) * 100);
+    let bodyHtml = "";
+
+    if (ex.type === "mcq") {
+      bodyHtml = `
+        <div class="choices-grid">
+          ${ex.choices
+            .map(
+              (c, i) => `<button type="button" class="choice-btn" data-mcq="${i}">${esc(c)}</button>`
+            )
+            .join("")}
+        </div>
+      `;
+    } else if (ex.type === "fill") {
+      bodyHtml = `
+        <form class="fill-row" id="fillForm">
+          <input type="text" id="fillInput" class="fill-input" placeholder="Tape le mot en anglais…" autocomplete="off" autocapitalize="none" spellcheck="false" />
+          <button type="submit" class="btn-primary">Vérifier</button>
+        </form>
+        ${ex.hint ? `<p class="hint-text">💡 Indice : ${esc(ex.hint)}</p>` : ""}
+      `;
+    } else if (ex.type === "order") {
+      bodyHtml = `
+        ${ex.fr ? `<p class="order-fr">🇫🇷 « ${esc(ex.fr)} »</p>` : ""}
+        <div class="order-answer" id="orderAnswer">
+          ${
+            activeLesson.orderPicked.length
+              ? activeLesson.orderPicked
+                  .map((w, i) => `<button type="button" class="word-chip picked" data-unpick="${i}">${esc(w.text)}</button>`)
+                  .join("")
+              : `<span class="order-placeholder">Clique sur les mots ci-dessous pour former la phrase…</span>`
+          }
+        </div>
+        <div class="order-bank" id="orderBank">
+          ${activeLesson.orderPool
+            .map(
+              (w, i) => `<button type="button" class="word-chip ${w.used ? "used" : ""}" data-pick="${i}" ${w.used ? "disabled" : ""}>${esc(w.text)}</button>`
+            )
+            .join("")}
+        </div>
+        <div class="order-actions">
+          <button type="button" class="btn-ghost" id="clearOrderBtn">Effacer</button>
+          <button type="button" class="btn-primary" id="checkOrderBtn" ${activeLesson.orderPicked.length === 0 ? "disabled" : ""}>Vérifier la phrase</button>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="practice-box">
+        <div class="ex-progress">
+          <span>Question ${activeLesson.exIndex + 1} sur ${exs.length}</span>
+          <div class="ex-bar"><div class="ex-bar-fill" style="width:${barPct}%"></div></div>
+          <span>Score : ${activeLesson.exScore}</span>
+        </div>
+
+        <div class="ex-card" id="exCard">
+          <div class="ex-type-tag">${
+            ex.type === "mcq" ? "Choix multiple" : ex.type === "fill" ? "Complète la phrase" : "Remets dans l'ordre"
+          }</div>
+          <h3 class="ex-prompt">${esc(ex.prompt)}</h3>
+          ${bodyHtml}
+          <div id="exFeedback"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  function finishExerciseAnswer(mod, isOk, explain, correctAnswerText) {
+    activeLesson.exAnswered = true;
+    if (isOk) {
+      activeLesson.exScore++;
+      sfx("ok");
+    } else {
+      sfx("bad");
+    }
+
+    const exs = mod.exercises || [];
+    const isLast = activeLesson.exIndex + 1 >= exs.length;
+    const fb = document.getElementById("exFeedback");
+    if (fb) {
+      fb.innerHTML = `
+        <div class="feedback-box ${isOk ? "ok" : "bad"}">
+          <div class="fb-main">
+            <strong>${isOk ? "✅ Exact !" : "❌ Pas tout à fait"}</strong>
+            ${!isOk && correctAnswerText ? `<div class="fb-answer">Réponse attendue : <b>${esc(correctAnswerText)}</b></div>` : ""}
+            <p>${esc(explain || "")}</p>
+          </div>
+          <div class="fb-actions">
+            ${
+              correctAnswerText
+                ? `<button type="button" class="audio-btn" data-speak="${esc(correctAnswerText)}">🔊 Écouter</button>`
+                : ""
+            }
+            <button type="button" class="btn-primary" id="nextExBtn">
+              ${isLast ? "Voir mon résultat →" : "Question suivante →"}
+            </button>
+          </div>
+        </div>
+      `;
+      const nextBtn = document.getElementById("nextExBtn");
+      if (nextBtn) {
+        nextBtn.focus();
+        nextBtn.addEventListener("click", () => {
+          if (isLast) {
+            activeLesson.exFinished = true;
+            const prog = modProg(mod.id);
+            prog.practice = true;
+            prog.bestScore = Math.max(prog.bestScore || 0, activeLesson.exScore);
+            saveState();
+            updateTopbar();
+            sfx("win");
+            launchConfetti();
+          } else {
+            activeLesson.exIndex++;
+            activeLesson.exAnswered = false;
+            activeLesson.orderPicked = [];
+            activeLesson.orderPool = [];
+          }
+          renderLesson();
+        });
       }
+    }
+  }
+
+  function bindStepEvents(mod, u) {
+    // Navigation par onglets d'étapes
+    $app.querySelectorAll("[data-go-step]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.getAttribute("data-go-step"));
+        if (!Number.isNaN(idx) && idx !== activeLesson.step) {
+          activeLesson.step = idx;
+          sfx("step");
+          renderLesson();
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }
+      });
+    });
+
+    const prevBtn = document.getElementById("prevStepBtn");
+    if (prevBtn) {
+      prevBtn.addEventListener("click", () => {
+        if (activeLesson.step > 0) {
+          activeLesson.step--;
+          renderLesson();
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }
+      });
+    }
+
+    const nextBtn = document.getElementById("nextStepBtn");
+    if (nextBtn) {
+      nextBtn.addEventListener("click", () => {
+        if (activeLesson.step === 0) {
+          modProg(mod.id).clip = true;
+          saveState();
+          updateTopbar();
+        }
+        if (activeLesson.step < 3) {
+          activeLesson.step++;
+          sfx("step");
+          renderLesson();
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }
+      });
+    }
+
+    // Étape 1 : Rejouer extrait + Mini-déclic
+    const replayBtn = document.getElementById("replayClipBtn");
+    if (replayBtn && u && u.clips && u.clips[mod.id]) {
+      replayBtn.addEventListener("click", () => {
+        const clip = u.clips[mod.id];
+        const iframe = document.getElementById("clipIframe");
+        if (iframe) {
+          iframe.src = `https://www.youtube-nocookie.com/embed/${encodeURIComponent(clip.videoId)}?start=${clip.start || 0}&end=${clip.end || 20}&autoplay=1&rel=0&modestbranding=1&cc_load_policy=1&cc_lang_pref=en&_=${Date.now()}`;
+        }
+        modProg(mod.id).clip = true;
+        saveState();
+        updateTopbar();
+      });
+    }
+
+    $app.querySelectorAll("[data-qc-pick]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.getAttribute("data-qc-pick"));
+        const clip = u && u.clips ? u.clips[mod.id] : null;
+        if (!clip || !clip.quickCheck) return;
+        activeLesson.quickChecked = idx;
+        modProg(mod.id).clip = true;
+        saveState();
+        updateTopbar();
+        sfx(idx === clip.quickCheck.answer ? "ok" : "bad");
+        renderLesson();
+      });
+    });
+
+    // Étape 4 : Exercices
+    const retryBtn = document.getElementById("retryPracticeBtn");
+    if (retryBtn) {
+      retryBtn.addEventListener("click", () => {
+        activeLesson.exIndex = 0;
+        activeLesson.exScore = 0;
+        activeLesson.exAnswered = false;
+        activeLesson.exFinished = false;
+        activeLesson.orderPicked = [];
+        activeLesson.orderPool = [];
+        renderLesson();
+      });
+    }
+
+    const exs = mod.exercises || [];
+    const ex = exs[activeLesson.exIndex];
+    if (activeLesson.step === 3 && ex && !activeLesson.exFinished) {
+      if (ex.type === "mcq") {
+        $app.querySelectorAll("[data-mcq]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (activeLesson.exAnswered) return;
+            const picked = Number(btn.getAttribute("data-mcq"));
+            const ok = picked === ex.answer;
+            $app.querySelectorAll("[data-mcq]").forEach((b, i) => {
+              b.disabled = true;
+              if (i === ex.answer) b.classList.add("correct");
+              else if (i === picked) b.classList.add("wrong");
+            });
+            finishExerciseAnswer(mod, ok, ex.explain, ex.choices[ex.answer]);
+          });
+        });
+      } else if (ex.type === "fill") {
+        const form = document.getElementById("fillForm");
+        const input = document.getElementById("fillInput");
+        if (input) input.focus();
+        if (form && input) {
+          form.addEventListener("submit", (e) => {
+            e.preventDefault();
+            if (activeLesson.exAnswered) return;
+            const val = norm(input.value);
+            if (!val) {
+              input.focus();
+              return;
+            }
+            const accepted = (ex.accepted || []).map(norm);
+            const ok = accepted.includes(val);
+            input.disabled = true;
+            input.classList.add(ok ? "correct" : "wrong");
+            const btn = form.querySelector("button[type=submit]");
+            if (btn) btn.disabled = true;
+            let fullSentence = ex.prompt.includes("___")
+              ? ex.prompt.replace("___", ex.accepted[0])
+              : ex.accepted[0];
+            const quoted = fullSentence.match(/«([^»]+)»/);
+            if (quoted) fullSentence = quoted[1].trim();
+            fullSentence = fullSentence.replace(/\s*\([^)]*\)\s*/g, " ").replace(/\s+/g, " ").trim();
+            finishExerciseAnswer(mod, ok, ex.explain, fullSentence);
+          });
+        }
+      } else if (ex.type === "order") {
+        $app.querySelectorAll("[data-pick]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (activeLesson.exAnswered) return;
+            const i = Number(btn.getAttribute("data-pick"));
+            const item = activeLesson.orderPool[i];
+            if (item && !item.used) {
+              item.used = true;
+              activeLesson.orderPicked.push(item);
+              renderLesson();
+            }
+          });
+        });
+        $app.querySelectorAll("[data-unpick]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (activeLesson.exAnswered) return;
+            const i = Number(btn.getAttribute("data-unpick"));
+            const removed = activeLesson.orderPicked.splice(i, 1)[0];
+            if (removed) {
+              const orig = activeLesson.orderPool.find((x) => x.id === removed.id);
+              if (orig) orig.used = false;
+            }
+            renderLesson();
+          });
+        });
+        const clearBtn = document.getElementById("clearOrderBtn");
+        if (clearBtn) {
+          clearBtn.addEventListener("click", () => {
+            if (activeLesson.exAnswered) return;
+            activeLesson.orderPicked = [];
+            activeLesson.orderPool.forEach((x) => (x.used = false));
+            renderLesson();
+          });
+        }
+        const checkBtn = document.getElementById("checkOrderBtn");
+        if (checkBtn) {
+          checkBtn.addEventListener("click", () => {
+            if (activeLesson.exAnswered || !activeLesson.orderPicked.length) return;
+            const userSentence = activeLesson.orderPicked.map((x) => x.text).join(" ");
+            const expected = ex.words.join(" ");
+            const ok = norm(userSentence) === norm(expected);
+            checkBtn.disabled = true;
+            if (clearBtn) clearBtn.disabled = true;
+            finishExerciseAnswer(mod, ok, ex.explain, expected);
+          });
+        }
+      }
+    }
+  }
+
+  // ---------- Routage & événements globaux ----------
+  function render() {
+    updateTopbar();
+    const hash = location.hash || "#/";
+    const match = hash.match(/^#\/module\/([^/?#]+)/);
+    if (match) {
+      openLesson(decodeURIComponent(match[1]), activeLesson.moduleId !== decodeURIComponent(match[1]));
+    } else {
+      renderHome();
+    }
+  }
+
+  // Délégation globale pour boutons audio & sélection d'univers
+  document.addEventListener("click", (e) => {
+    const speakEl = e.target.closest("[data-speak]");
+    if (speakEl) {
+      e.preventDefault();
+      e.stopPropagation();
+      speak(speakEl.getAttribute("data-speak"), 0.98);
+      return;
+    }
+    const slowEl = e.target.closest("[data-speak-slow]");
+    if (slowEl) {
+      e.preventDefault();
+      e.stopPropagation();
+      speak(slowEl.getAttribute("data-speak-slow"), 0.72);
+      return;
+    }
+    const pickU = e.target.closest("[data-pick-universe]");
+    if (pickU) {
+      e.preventDefault();
+      const id = pickU.getAttribute("data-pick-universe");
+      // Reset la mini-question de l'extrait si on change d'univers en pleine étape 1
+      activeLesson.quickChecked = null;
+      setUniverse(id);
+      return;
+    }
+  });
+
+  const universeTrigger = document.getElementById("universeTrigger");
+  if (universeTrigger) universeTrigger.addEventListener("click", openUniverseModal);
+
+  const closeModalBtn = document.getElementById("closeModalBtn");
+  if (closeModalBtn) closeModalBtn.addEventListener("click", closeUniverseModal);
+
+  if ($modal) {
+    $modal.addEventListener("click", (e) => {
+      if (e.target === $modal) closeUniverseModal();
     });
   }
-  checkBadges();
-  flushOutbox();
-  updateBadges();
+
+  const muteBtn = document.getElementById("muteBtn");
+  if (muteBtn) {
+    muteBtn.addEventListener("click", () => {
+      state.muted = !state.muted;
+      saveState();
+      updateTopbar();
+      toast(state.muted ? "🔇 Sons désactivés" : "🔊 Sons activés");
+    });
+  }
+
+  window.addEventListener("hashchange", () => {
+    render();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+
+  render();
 })();
